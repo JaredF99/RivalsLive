@@ -1,0 +1,34 @@
+# Project planning & local docs
+docs/
+
+# Build & bundle artifacts
+dist/
+build/
+*.spec
+*.exe
+*.exe.new
+
+# Local runtime cache & user settings
+cache/
+config.json
+*.json.tmp
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# IDE & OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
