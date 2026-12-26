@@ -23,11 +23,59 @@ import zipfile
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from app.constants import APP_VERSION  # noqa: E402
+
 ENTRY_SCRIPT = ROOT_DIR / "Rivals Live.pyw"
 ASSETS_DIR = ROOT_DIR / "assets"
 ICON_FILE = ASSETS_DIR / "app_icon.ico"
 DIST_DIR = ROOT_DIR / "dist"
 APP_NAME = "Rivals Live"
+
+
+def _version_quad(version_str: str) -> tuple[int, int, int, int]:
+    parts = [int(p) for p in version_str.lstrip("vV").split("-")[0].split(".") if p.isdigit()]
+    while len(parts) < 4:
+        parts.append(0)
+    return (parts[0], parts[1], parts[2], parts[3])
+
+
+def _render_version_info(version_str: str = APP_VERSION) -> str:
+    quad = _version_quad(version_str)
+    ver_dot = ".".join(str(x) for x in quad)
+    return f"""# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={quad},
+    prodvers={quad},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          StringStruct('CompanyName', 'Rivals Live'),
+          StringStruct('FileDescription', 'Rivals Live'),
+          StringStruct('FileVersion', '{ver_dot}'),
+          StringStruct('InternalName', 'Rivals Live'),
+          StringStruct('OriginalFilename', 'Rivals Live.exe'),
+          StringStruct('ProductName', 'Rivals Live'),
+          StringStruct('ProductVersion', '{ver_dot}'),
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"""
 
 # Heavy / unrelated modules commonly present in global Python environments
 EXCLUDED_MODULES = (
@@ -56,38 +104,6 @@ EXCLUDED_MODULES = (
     "wheel",
     "setuptools",
 )
-
-VERSION_INFO_TEMPLATE = """# UTF-8
-VSVersionInfo(
-  ffi=FixedFileInfo(
-    filevers=(1, 0, 0, 0),
-    prodvers=(1, 0, 0, 0),
-    mask=0x3f,
-    flags=0x0,
-    OS=0x40004,
-    fileType=0x1,
-    subtype=0x0,
-    date=(0, 0)
-  ),
-  kids=[
-    StringFileInfo([
-      StringTable(
-        '040904B0',
-        [
-          StringStruct('CompanyName', 'Rivals Live'),
-          StringStruct('FileDescription', 'Rivals Live'),
-          StringStruct('FileVersion', '1.0.0.0'),
-          StringStruct('InternalName', 'Rivals Live'),
-          StringStruct('OriginalFilename', 'Rivals Live.exe'),
-          StringStruct('ProductName', 'Rivals Live'),
-          StringStruct('ProductVersion', '1.0.0.0'),
-        ]
-      )
-    ]),
-    VarFileInfo([VarStruct('Translation', [1033, 1200])])
-  ]
-)
-"""
 
 
 def _verify_embedded_icon(exe_path: Path) -> int:
@@ -170,7 +186,7 @@ def build_bundle(onefile: bool = False, make_zip: bool = False) -> Path:
         tmp_dist = tmp_path / "dist"
         spec_dir = tmp_path / "spec"
         version_file = tmp_path / "version_info.txt"
-        version_file.write_text(VERSION_INFO_TEMPLATE, encoding="utf-8")
+        version_file.write_text(_render_version_info(APP_VERSION), encoding="utf-8")
 
         sep = ";" if os.name == "nt" else ":"
         cmd = [

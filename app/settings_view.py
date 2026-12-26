@@ -20,6 +20,7 @@ from .config import (
     matchups_equal_default,
 )
 from .constants import (
+    APP_VERSION,
     CANONICAL_HEROES,
     COLORS,
     DIVE_HERO_IDS,
@@ -234,7 +235,7 @@ class SettingsView(tk.Frame):
 
         tk.Label(
             left_titles,
-            text="  ·  Text size, ban decision weights, and counter-pick matchups",
+            text=f"  ·  v{APP_VERSION}  ·  Text size, ban decision weights, and counter-pick matchups",
             bg=COLORS["surface"],
             fg=COLORS["text_secondary"],
             font=self._fonts["small"],

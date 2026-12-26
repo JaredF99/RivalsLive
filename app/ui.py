@@ -28,12 +28,13 @@ from .bans import (
     analyze_bans,
 )
 from .config import AppConfig, ConfigManager
-from .constants import ASSETS_DIR, COLORS, SITE_BASE_URL, RankInfo, proficiency_color
+from .constants import APP_VERSION, ASSETS_DIR, COLORS, SITE_BASE_URL, RankInfo, proficiency_color
 from .detector import LocalGameDetector
 from .models import LiveMember, LiveTeam, PlayerProfileExtras
 from .poller import AppState, LivePollerWorker, MatchPollerEngine
 from .sample_data import build_sample_state
 from .settings_view import SettingsView
+from .updater import UpdateInfo, check_for_update_async
 from .ui_helpers import (
     CustomScrollbar,
     apply_window_icon,
@@ -169,6 +170,9 @@ class RivalsLiveApp:
         self._inflight_icon_keys: Set[Tuple[str, int, int]] = set()
         self._icon_queue: queue.Queue[Tuple[str, int, int, Optional[Image.Image]]] = queue.Queue()
         self._state_queue: queue.Queue[AppState] = queue.Queue()
+        self._update_queue: queue.Queue[UpdateInfo] = queue.Queue()
+        self._available_update: Optional[UpdateInfo] = None
+        self._update_dismissed: bool = False
 
         self._last_state: Optional[AppState] = None
         self._real_last_state: Optional[AppState] = None
@@ -222,6 +226,7 @@ class RivalsLiveApp:
 
         self.worker.start()
         self.root.after(120, self._drain_queues)
+        self.root.after(1500, self._start_update_check)
 
     def _refresh_win32_icon(self) -> None:
         destroy_win32_icons(self._win32_icons)
@@ -405,7 +410,59 @@ class RivalsLiveApp:
         self.header_divider = tk.Frame(self.root, bg=COLORS["border"], height=1)
         self.header_divider.pack(fill="x")
 
-        # 2. Optional Banner Area
+        # 2a. Optional Dismissible Update Bar (shown only when a newer GitHub Release exists)
+        self.update_frame = tk.Frame(self.root, bg=COLORS["counter_bg"], padx=14, pady=6)
+        self.update_lbl = tk.Label(
+            self.update_frame,
+            text="",
+            bg=COLORS["counter_bg"],
+            fg="#E0F2FE",
+            font=self._fonts["body"],
+            anchor="w",
+        )
+        self.update_lbl.pack(side="left", fill="x", expand=True)
+
+        self.update_download_btn = tk.Button(
+            self.update_frame,
+            text="Download",
+            command=self._open_update_release,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=3,
+            font=self._fonts["small_b"],
+            cursor="hand2",
+        )
+        set_button_colors(
+            self.update_download_btn,
+            bg="#1D3D5C",
+            fg=COLORS["counter_accent"],
+            hover_bg="#265078",
+            hover_fg="#FFFFFF",
+        )
+        self.update_download_btn.pack(side="right", padx=(6, 0))
+
+        self.update_dismiss_btn = tk.Button(
+            self.update_frame,
+            text="×",
+            command=self._dismiss_update_banner,
+            relief="flat",
+            bd=0,
+            padx=7,
+            pady=2,
+            font=self._fonts["body_b"],
+            cursor="hand2",
+        )
+        set_button_colors(
+            self.update_dismiss_btn,
+            bg=COLORS["counter_bg"],
+            fg=COLORS["text_secondary"],
+            hover_bg="#1F3448",
+            hover_fg=COLORS["text_primary"],
+        )
+        self.update_dismiss_btn.pack(side="right", padx=(6, 0))
+
+        # 2b. Optional Status / Warning Banner Area
         self.banner_frame = tk.Frame(self.root, bg=COLORS["amber_bg"], padx=14, pady=7)
         self.banner_lbl = tk.Label(
             self.banner_frame,
@@ -687,6 +744,13 @@ class RivalsLiveApp:
             if not self._sample_mode:
                 self._apply_state(latest_state)
 
+        while True:
+            try:
+                upd = self._update_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._show_update_banner(upd)
+
         for _ in range(48):
             try:
                 url, w, h, pil_img = self._icon_queue.get_nowait()
@@ -785,13 +849,40 @@ class RivalsLiveApp:
                 match_changed = reset_scroll or (new_live_key != prev_live_key)
                 self._redraw_canvas(preserve_scroll=not match_changed)
 
+    def _start_update_check(self) -> None:
+        check_for_update_async(
+            on_result=self._update_queue.put,
+            current_version=APP_VERSION,
+        )
+
+    def _show_update_banner(self, info: UpdateInfo) -> None:
+        if self._update_dismissed or not info.update_available:
+            return
+        self._available_update = info
+        self.update_lbl.configure(
+            text=f"Update available: {info.latest_tag}  (installed v{info.current_version})"
+        )
+        self.update_download_btn.configure(text=f"Download {info.latest_tag}")
+        if not self.update_frame.winfo_ismapped():
+            self.update_frame.pack(fill="x", after=self.header_divider)
+
+    def _open_update_release(self) -> None:
+        if self._available_update is not None:
+            webbrowser.open(self._available_update.release_url)
+
+    def _dismiss_update_banner(self) -> None:
+        self._update_dismissed = True
+        if self.update_frame.winfo_ismapped():
+            self.update_frame.pack_forget()
+
     def _update_banner(self, state: AppState) -> None:
+        anchor_widget = self.update_frame if self.update_frame.winfo_ismapped() else self.header_divider
         if state.banner_kind == "turnstile" and state.banner_message:
             self.banner_frame.configure(bg=COLORS["amber_bg"])
             self.banner_lbl.configure(bg=COLORS["amber_bg"], fg=COLORS["amber_fg"], text=state.banner_message)
             self.banner_action_btn.pack(side="right", padx=(8, 0))
             if not self.banner_frame.winfo_ismapped():
-                self.banner_frame.pack(fill="x", after=self.header_divider)
+                self.banner_frame.pack(fill="x", after=anchor_widget)
         elif state.banner_kind in ("warning", "error") and state.banner_message:
             bg = COLORS["error_bg"] if state.banner_kind == "error" else COLORS["amber_bg"]
             fg = COLORS["error_fg"] if state.banner_kind == "error" else COLORS["amber_fg"]
@@ -799,7 +890,7 @@ class RivalsLiveApp:
             self.banner_lbl.configure(bg=bg, fg=fg, text=state.banner_message)
             self.banner_action_btn.pack_forget()
             if not self.banner_frame.winfo_ismapped():
-                self.banner_frame.pack(fill="x", after=self.header_divider)
+                self.banner_frame.pack(fill="x", after=anchor_widget)
         else:
             self.banner_action_btn.pack_forget()
             if self.banner_frame.winfo_ismapped():

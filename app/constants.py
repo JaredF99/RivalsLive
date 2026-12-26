@@ -13,6 +13,10 @@ API_BASE_URL = "https://api.rivalsdata.com"
 SITE_BASE_URL = "https://rivalsdata.com"
 CDN_BASE_URL = "https://cdn.rivalsdata.com"
 DEFAULT_AVATAR_URL = f"{SITE_BASE_URL}/assets/icons/30000001.webp"
+
+APP_VERSION = "1.0.1"
+GITHUB_REPO = "JaredF99/RivalsLive"
+GITHUB_RELEASES_LATEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
 def resolve_bundle_dir() -> Path:
     """Return directory containing read-only bundled resources (source or PyInstaller frozen exe)."""
     if getattr(sys, "frozen", False):

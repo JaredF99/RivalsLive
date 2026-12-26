@@ -27,6 +27,7 @@ Settings (`config.json`) and cached API responses (`cache/`) are created automat
   - Automatically retries with progressive backoff while a match is loading and auto-refreshes once hidden/streamer-mode names reveal after match start.
 - **100% Local Bundled Hero & Rank Icons:** Normal and Lord hero portraits (`assets/heroes/normal/`, `assets/heroes/lord/`) plus rank emblems (`assets/ranks/`) load completely locally with **0 network requests** to `rivalsdata.com` (automatically showing Lord portraits at Lv 20+ proficiency).
 - **Second-Monitor Ready & Customizable:** Remembers monitor geometry and Always-on-Top state in `config.json`, includes an optional manual UID switch, and offers an in-window Settings panel (`Ctrl+,` or the gear icon) for dynamic text scaling, ban weights/presets, and custom counter-pick matchups.
+- **Zero-API Startup Update Checks:** Checks for newer GitHub Releases once every 24 hours in the background via a single non-redirecting `HEAD` request to `/releases/latest` (0 GitHub REST API calls, 0 response body bytes, cached in `cache/update_check.json`) and displays a subtle, dismissible banner with a direct download link when an update is available.
 
 ## Quick Start (From Source)
 
@@ -93,6 +94,7 @@ app/
   settings_view.py         # In-window Settings UI (text scale, ban weights, counter picks)
   ui.py                    # Dark-mode tkinter second-monitor UI
   ui_helpers.py            # Win32 dark titlebar/taskbar icon & custom dark widgets
+  updater.py               # Zero-API GitHub Release update checker (24h disk cache)
 assets/                    # Bundled app icon, hero portraits (normal/Lord), and rank emblems
 scripts/
   build_exe.py             # PyInstaller bundler outputting to dist/
@@ -105,3 +107,9 @@ tests/                     # Unit test suite
 ```powershell
 python -m unittest discover -s tests -v
 ```
+
+## License
+
+Copyright (c) 2026 Jared Fleischer (JaredF99). All Rights Reserved.
+
+Source-available for **personal, non-commercial use only**. Copying, modifying, redistributing, or reusing the code requires prior written permission — see [LICENSE](LICENSE) for full terms.
