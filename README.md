@@ -2,6 +2,15 @@
 
 A lightweight, **100% ad-free**, **hands-free** Windows desktop app for your second monitor that automatically detects whichever Marvel Rivals account UID is currently running on your PC, displays and auto-refreshes the live game lobby from [rivalsdata.com](https://rivalsdata.com) whenever you enter a new match, and computes Competitive draft ban recommendations.
 
+## Download (Windows)
+
+Grab the latest pre-built Windows release from the **[Releases page](https://github.com/JaredF99/RivalsLive/releases/latest)** — no Python installation required:
+
+- **`Rivals Live-win64.zip`** *(Recommended)* — Unzip anywhere and run **`Rivals Live.exe`**. Uses a pre-unpacked folder layout for near-instant startup with zero temp extraction on launch.
+- **`Rivals Live.exe`** — Single-file portable executable if you prefer a standalone binary.
+
+Settings (`config.json`) and cached API responses (`cache/`) are created automatically beside `Rivals Live.exe`.
+
 ## Features
 
 - **Zero Ads & ~10× Lighter than Chromium:** Calls `https://api.rivalsdata.com` directly in Python (`tkinter` + `Pillow`), using ~25–45 MB RAM and near-0% idle CPU with tear-free dark-mode canvas rendering and a dark Windows titlebar. Never fetches ad scripts or analytics.
