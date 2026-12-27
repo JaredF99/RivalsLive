@@ -180,7 +180,7 @@ def build_bundle(onefile: bool = False, make_zip: bool = False) -> Path:
 
     DIST_DIR.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="rivals_live_build_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="rivals_live_build_", ignore_cleanup_errors=True) as tmp:
         tmp_path = Path(tmp)
         work_dir = tmp_path / "work"
         tmp_dist = tmp_path / "dist"
@@ -227,7 +227,19 @@ def build_bundle(onefile: bool = False, make_zip: bool = False) -> Path:
             output_exe = DIST_DIR / f"{APP_NAME}.exe"
             staged = DIST_DIR / f"{APP_NAME}.exe.new"
             shutil.copy2(built_exe, staged)
-            staged.replace(output_exe)
+            try:
+                staged.replace(output_exe)
+            except PermissionError:
+                # On Windows/NTFS, a running .exe cannot be deleted in-place, but CAN be moved aside
+                # on the same volume so the freshly built executable takes its exact path immediately.
+                if sys.platform == "win32" and output_exe.exists():
+                    prev_dir = Path(tempfile.gettempdir()) / "rivals_live_replaced_exes"
+                    prev_dir.mkdir(parents=True, exist_ok=True)
+                    moved_old = prev_dir / f"{APP_NAME}.{os.getpid()}.old.exe"
+                    output_exe.rename(moved_old)
+                    staged.replace(output_exe)
+                else:
+                    raise
         else:
             built_dir = tmp_dist / APP_NAME
             if not built_dir.is_dir():

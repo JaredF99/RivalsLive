@@ -19,19 +19,31 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from app.constants import ASSETS_DIR, DEFAULT_AVATAR_URL, _HERO_LIST  # noqa: E402
+from app.constants import ASSETS_DIR, DEFAULT_AVATAR_URL, SITE_BASE_URL, _HERO_LIST  # noqa: E402
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 ICON_SIZE = 128
+
+ROLE_EMBLEM_URLS: Dict[str, str] = {
+    "vanguard": "https://rivalskins.com/wp-content/uploads/marvel-assets/ui/roles/vanguard.png",
+    "duelist": "https://rivalskins.com/wp-content/uploads/marvel-assets/ui/roles/duelist.png",
+    "strategist": "https://rivalskins.com/wp-content/uploads/marvel-assets/ui/roles/strategist.png",
+}
+
+DEADPOOL_ROLE_VARIANTS: Dict[int, Tuple[str, str]] = {
+    10571: ("tankpool", "vanguard"),
+    10572: ("dpspool", "duelist"),
+    10573: ("stratpool", "strategist"),
+}
 
 RANK_ASSET_NAMES: Dict[str, str] = {
     "bronze": "1%20Bronze%20Rank.png",
@@ -82,11 +94,32 @@ def _save_square_png(raw_bytes: bytes, dest: Path, size: int = ICON_SIZE) -> Non
     tmp.replace(dest)
 
 
+def _composite_role_badge(base_rgba: Image.Image, role_rgba: Image.Image) -> Image.Image:
+    """Overlay a crisp white comic-outlined role emblem in the bottom-right corner."""
+    bw, bh = base_rgba.size
+    badge_sz = int(round(bw * 0.48))
+    glyph = role_rgba.resize((badge_sz, badge_sz), Image.Resampling.LANCZOS)
+    alpha = glyph.getchannel("A")
+    outline_mask = alpha.filter(ImageFilter.MaxFilter(7)).filter(ImageFilter.MaxFilter(5))
+    pad = 10
+    canvas = Image.new("RGBA", (badge_sz + pad * 2, badge_sz + pad * 2), (0, 0, 0, 0))
+    outline_layer = Image.new("RGBA", (badge_sz, badge_sz), (15, 17, 23, 255))
+    outline_layer.putalpha(outline_mask)
+    white_layer = Image.new("RGBA", (badge_sz, badge_sz), (255, 255, 255, 255))
+    white_layer.putalpha(alpha)
+    canvas.paste(outline_layer, (pad, pad), outline_layer)
+    canvas.paste(white_layer, (pad, pad), white_layer)
+    out = base_rgba.copy()
+    out.alpha_composite(canvas, (bw - badge_sz - pad + 4, bh - badge_sz - pad + 4))
+    return out
+
+
 def sync_assets(force: bool = False) -> Tuple[int, int, List[str]]:
     normal_dir = ASSETS_DIR / "heroes" / "normal"
     lord_dir = ASSETS_DIR / "heroes" / "lord"
     ranks_dir = ASSETS_DIR / "ranks"
-    for d in (normal_dir, lord_dir, ranks_dir):
+    roles_dir = ASSETS_DIR / "roles"
+    for d in (normal_dir, lord_dir, ranks_dir, roles_dir):
         d.mkdir(parents=True, exist_ok=True)
 
     normal_map = _scrape_asset_map("https://rivalskins.com/assets/hero-icons-avatars/")
@@ -97,10 +130,9 @@ def sync_assets(force: bool = False) -> Tuple[int, int, List[str]]:
     skipped = 0
     errors: List[str] = []
 
-    # Cache downloaded raw bytes by base URL so Deadpool role variants reuse 1 download
     mem_raw: Dict[str, bytes] = {}
 
-    def _download_one(url: Optional[str], dest: Path, label: str) -> None:
+    def _download_one(url: Optional[str], dest: Path, label: str, size: Optional[int] = ICON_SIZE) -> None:
         nonlocal downloaded, skipped
         if not force and dest.is_file():
             skipped += 1
@@ -113,15 +145,28 @@ def sync_assets(force: bool = False) -> Tuple[int, int, List[str]]:
             if raw is None:
                 raw = _fetch_bytes(url)
                 mem_raw[url] = raw
-            _save_square_png(raw, dest)
+            if size is None:
+                with Image.open(io.BytesIO(raw)) as opened:
+                    img = opened.convert("RGBA")
+                tmp = dest.with_suffix(".png.tmp")
+                img.save(tmp, format="PNG", optimize=True)
+                tmp.replace(dest)
+            else:
+                _save_square_png(raw, dest, size=size)
             downloaded += 1
         except Exception as exc:
             errors.append(f"{label}: {exc}")
 
     _download_one(DEFAULT_AVATAR_URL, ASSETS_DIR / "default_avatar.png", "default_avatar")
 
+    for role_name, role_url in ROLE_EMBLEM_URLS.items():
+        _download_one(role_url, roles_dir / f"{role_name}.png", f"role:{role_name}", size=None)
+
     for hero in _HERO_LIST:
-        base_id = 1057 if hero.id in (10571, 10572, 10573) else hero.id
+        if hero.id in DEADPOOL_ROLE_VARIANTS:
+            # Handled after base Deadpool icon so role badges are distinct per role
+            continue
+        base_id = hero.id
         normal_key = (
             f"img_squarehead_{base_id}0011_avatar.png"
             if base_id == 1011
@@ -136,6 +181,28 @@ def sync_assets(force: bool = False) -> Tuple[int, int, List[str]]:
 
         _download_one(normal_url, normal_dir / f"{hero.slug}.png", f"normal:{hero.slug}")
         _download_one(lord_url, lord_dir / f"{hero.slug}.png", f"lord:{hero.slug}")
+
+    # Deadpool role-specific icons (10571 Tankpool, 10572 DPSpool, 10573 Stratpool)
+    base_dp_normal = normal_dir / "deadpool.png"
+    for _hid, (slug, role_name) in DEADPOOL_ROLE_VARIANTS.items():
+        lord_dest = lord_dir / f"{slug}.png"
+        _download_one(f"{SITE_BASE_URL}/assets/heroes/{slug}.webp", lord_dest, f"lord:{slug}")
+
+        norm_dest = normal_dir / f"{slug}.png"
+        if not force and norm_dest.is_file():
+            skipped += 1
+        elif base_dp_normal.is_file() and (roles_dir / f"{role_name}.png").is_file():
+            try:
+                with Image.open(base_dp_normal) as dp_im, Image.open(roles_dir / f"{role_name}.png") as r_im:
+                    badged = _composite_role_badge(dp_im.convert("RGBA"), r_im.convert("RGBA"))
+                tmp = norm_dest.with_suffix(".png.tmp")
+                badged.save(tmp, format="PNG", optimize=True)
+                tmp.replace(norm_dest)
+                downloaded += 1
+            except Exception as exc:
+                errors.append(f"normal:{slug}: {exc}")
+        else:
+            errors.append(f"Missing base deadpool or role emblem for normal:{slug}")
 
     for rank_slug, fname in RANK_ASSET_NAMES.items():
         _download_one(rank_map.get(fname), ranks_dir / f"{rank_slug}.png", f"rank:{rank_slug}")

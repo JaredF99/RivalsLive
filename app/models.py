@@ -14,6 +14,7 @@ from .constants import (
     RankInfo,
     avatar_url,
     build_rank_info,
+    canonical_ban_hero_id,
     current_season_id,
     format_status_label,
     get_hero,
@@ -113,6 +114,7 @@ class PlayerProfileExtras:
     peak_season_label: Optional[str]
     comp_wins: Optional[int] = None
     comp_losses: Optional[int] = None
+    level: Optional[int] = None
     fetched_at: float = 0.0
 
 
@@ -190,6 +192,7 @@ class LiveMember:
     peak_rank_info: Optional[RankInfo] = None
     peak_rank_score: Optional[float] = None
     peak_season_label: Optional[str] = None
+    level: Optional[int] = None
 
     @property
     def winrate(self) -> Optional[int]:
@@ -405,6 +408,8 @@ def _parse_top_heroes_and_role(
         wr = round((w / total) * 100) if total > 0 else None
         pr = (total / total_games_denom) if (total_games_denom > 0 and total > 0) else None
         prof_lvl = prof_by_hero.get(hid)
+        if prof_lvl is None:
+            prof_lvl = prof_by_hero.get(canonical_ban_hero_id(hid))
         is_lord = prof_lvl is not None and prof_lvl >= LORD_PROFICIENCY_LEVEL
         season_stats.append(
             TopHeroStat(
@@ -695,6 +700,7 @@ def parse_live_game(
             peak_rank_info=peak_rank_info,
             peak_rank_score=peak_rank_score,
             peak_season_label=peak_season_label,
+            level=_to_int(pdata.get("level")),
         )
         by_side.setdefault(side, []).append(member)
 

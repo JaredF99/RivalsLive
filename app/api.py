@@ -53,12 +53,12 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-# Default global pacing tuned to prevent burst rate-limit / Cloudflare Turnstile triggers
-DEFAULT_INTERACTIVE_SPACING_SECONDS = 0.35
-DEFAULT_BACKGROUND_SPACING_SECONDS = 1.15
-DEFAULT_BACKGROUND_JITTER_SECONDS = 0.25
-DEFAULT_MAX_BG_REQUESTS_PER_MINUTE = 18
-POOL_MAX_IDLE_PER_HOST = 2
+# Global pacing tuned for fast parallel match loading while avoiding burst 429s
+DEFAULT_INTERACTIVE_SPACING_SECONDS = 0.12
+DEFAULT_BACKGROUND_SPACING_SECONDS = 0.08
+DEFAULT_BACKGROUND_JITTER_SECONDS = 0.03
+DEFAULT_MAX_BG_REQUESTS_PER_MINUTE = 60
+POOL_MAX_IDLE_PER_HOST = 8
 POOL_IDLE_TTL_SECONDS = 45.0
 ICON_RAW_MEM_LIMIT = 128
 
@@ -70,6 +70,7 @@ class ApiError:
     message: str
     raw: str = ""
     retry_after_seconds: Optional[float] = None
+    challenge_kind: str = ""  # "" | "waf" | "turnstile"
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,7 @@ class ApiRateGovernor:
                 message=base.message,
                 raw=base.raw,
                 retry_after_seconds=rem,
+                challenge_kind=base.challenge_kind,
             )
 
     def record_success(self) -> None:
@@ -183,6 +185,10 @@ class ApiRateGovernor:
             self._consecutive_turnstiles = 0
             self._cooldown_error = None
             self._cooldown_until_mono = 0.0
+
+    def clear_cooldown(self) -> None:
+        """Immediately clear active 429/Turnstile cooldown (e.g. right after in-app verification)."""
+        self.record_success()
 
     def record_error(self, err: ApiError, now_mono: Optional[float] = None) -> float:
         """Record a server rate-limit or Turnstile error; returns applied cooldown duration."""
@@ -215,6 +221,7 @@ class ApiRateGovernor:
                     message=err.message,
                     raw=err.raw,
                     retry_after_seconds=wait,
+                    challenge_kind=err.challenge_kind,
                 )
             return max(0.0, self._cooldown_until_mono - now)
 
@@ -245,6 +252,7 @@ class ApiRateGovernor:
                         message=base.message,
                         raw=base.raw,
                         retry_after_seconds=rem,
+                        challenge_kind=base.challenge_kind,
                     )
 
                 # Prune timestamps older than 60s
@@ -473,6 +481,7 @@ class RivalsDataClient:
         governor: Optional[ApiRateGovernor] = None,
         cache: Optional[ApiResponseCache] = None,
         pool: Optional[_HostConnectionPool] = None,
+        browser_transport: Optional[Any] = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -480,10 +489,20 @@ class RivalsDataClient:
         self.cache = cache
         self._pool = pool or _HostConnectionPool()
         self._owns_pool = pool is None
+        self._transport_lock = threading.Lock()
+        self._browser_transport = browser_transport
 
         # In-flight POST deduplication: (path, canonical_json) -> (Event, Optional[ApiResult])
         self._inflight_lock = threading.Lock()
         self._inflight: Dict[Tuple[str, str], Tuple[threading.Event, list]] = {}
+
+    def set_browser_transport(self, transport: Optional[Any]) -> None:
+        """Attach or clear a verified in-app browser HTTP transport (e.g. WebView2Transport)."""
+        with self._transport_lock:
+            self._browser_transport = transport
+
+    def clear_cooldown(self) -> None:
+        self.governor.clear_cooldown()
 
     def cooldown_remaining(self) -> float:
         return self.governor.cooldown_remaining()
@@ -572,20 +591,49 @@ class RivalsDataClient:
             "Origin": SITE_BASE_URL,
             "Referer": f"{SITE_BASE_URL}/",
         }
+        with self._transport_lock:
+            bt = self._browser_transport
+        use_browser = bt is not None and callable(getattr(bt, "is_ready", None)) and bool(bt.is_ready())
+
         try:
-            status, resp_headers, raw_bytes = self._pool.request(
-                method="POST",
-                url=url,
-                headers=headers,
-                body=body,
-                timeout=timeout or self.timeout,
-            )
+            if use_browser:
+                status, resp_headers, raw_bytes = bt.request(
+                    method="POST",
+                    url=url,
+                    headers=headers,
+                    body=body,
+                    timeout=timeout or self.timeout,
+                )
+            else:
+                status, resp_headers, raw_bytes = self._pool.request(
+                    method="POST",
+                    url=url,
+                    headers=headers,
+                    body=body,
+                    timeout=timeout or self.timeout,
+                )
             raw_text = raw_bytes.decode("utf-8", errors="replace")
             if 200 <= status < 300:
                 self.governor.record_success()
                 return ApiResult(ok=True, data=json.loads(raw_text))
 
             err = self._classify_http_status(status, resp_headers, raw_text)
+            if (
+                use_browser
+                and status == 403
+                and err.kind == "bad_request"
+                and str(getattr(bt, "origin", "")).rstrip("/").lower() == self.base_url.lower()
+            ):
+                err = ApiError(
+                    kind="turnstile_required",
+                    status=status,
+                    message="Cloudflare verification required on rivalsdata.com",
+                    raw=err.raw,
+                    retry_after_seconds=err.retry_after_seconds,
+                    challenge_kind="turnstile",
+                )
+            if err.kind == "turnstile_required" and use_browser and callable(getattr(bt, "set_ready", None)):
+                bt.set_ready(False)
             if err.kind in ("rate_limited", "turnstile_required"):
                 applied_wait = self.governor.record_error(err)
                 err = ApiError(
@@ -594,6 +642,7 @@ class RivalsDataClient:
                     message=err.message,
                     raw=err.raw,
                     retry_after_seconds=applied_wait,
+                    challenge_kind=err.challenge_kind,
                 )
             return ApiResult(ok=False, error=err)
         except Exception as exc:
@@ -619,13 +668,18 @@ class RivalsDataClient:
             pass
 
         low = err_text.lower()
-        if cf_mitigated == "challenge" or (status == 403 and ("turnstile required" in low or "text/html" in content_type)):
+        is_waf_challenge = cf_mitigated == "challenge" or (
+            status in (403, 503) and ("text/html" in content_type or "just a moment" in low or "_cf_chl_opt" in low)
+        )
+        is_turnstile_json = status == 403 and "turnstile required" in low
+        if is_waf_challenge or is_turnstile_json:
             return ApiError(
                 kind="turnstile_required",
                 status=status,
                 message="Cloudflare verification required on rivalsdata.com",
                 raw=err_text,
                 retry_after_seconds=retry_after,
+                challenge_kind="turnstile" if (is_turnstile_json and not is_waf_challenge) else "waf",
             )
         if status == 429:
             return ApiError(
@@ -699,6 +753,7 @@ class RivalsDataClient:
                 peak_season_label=summary.peak_season_label,
                 comp_wins=summary.comp_wins,
                 comp_losses=summary.comp_losses,
+                level=summary.level,
                 fetched_at=time.time(),
             ),
         )

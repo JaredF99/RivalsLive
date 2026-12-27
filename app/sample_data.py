@@ -13,6 +13,7 @@ from .models import (
     parse_recent_matches,
 )
 from .poller import AppState
+from .scoreboard import CurrentHeroPick
 
 
 def _ordered_matches(seq: List[tuple[int, bool]]) -> Dict[str, Any]:
@@ -30,12 +31,20 @@ def _ordered_matches(seq: List[tuple[int, bool]]) -> Dict[str, Any]:
     }
 
 
-def _profile(uid: str, level: int, score: float, season_label: str, ts: float) -> PlayerProfileExtras:
+def _profile(
+    uid: str,
+    level: int,
+    score: float,
+    season_label: str,
+    ts: float,
+    account_level: int = 50,
+) -> PlayerProfileExtras:
     return PlayerProfileExtras(
         uid=uid,
         peak_rank_info=build_rank_info(level, score),
         peak_rank_score=score,
         peak_season_label=season_label,
+        level=account_level,
         fetched_at=ts,
     )
 
@@ -68,6 +77,7 @@ def build_sample_state(now: float | None = None) -> AppState:
                 "proficiency": [
                     {"hero_id": 1024, "level": 28, "points": 900},  # Lord Hela
                     {"hero_id": 1034, "level": 12, "points": 320},  # Normal Iron Man
+                    {"hero_id": 1041, "level": 8, "points": 140},   # Normal Winter Soldier
                 ],
             },
             "1002": {
@@ -84,6 +94,11 @@ def build_sample_state(now: float | None = None) -> AppState:
                     {"hero_id": 1036, "wins": 4, "losses": 5},   # Spider-Man (44% WR off-pick vs Enemy OTP)
                     {"hero_id": 1029, "wins": 5, "losses": 3},   # Magik
                 ],
+                "proficiency": [
+                    {"hero_id": 1048, "level": 24, "points": 720},
+                    {"hero_id": 1036, "level": 14, "points": 310},
+                    {"hero_id": 1029, "level": 11, "points": 210},
+                ],
             },
             "1003": {
                 "uid": "1003",
@@ -97,6 +112,10 @@ def build_sample_state(now: float | None = None) -> AppState:
                     {"hero_id": 1027, "wins": 17, "losses": 7},  # Groot (countered by Enemy Punisher!)
                     {"hero_id": 1018, "wins": 7, "losses": 7},   # Doctor Strange
                 ],
+                "proficiency": [
+                    {"hero_id": 1027, "level": 31, "points": 980},
+                    {"hero_id": 1018, "level": 16, "points": 410},
+                ],
             },
             "1004": {
                 "uid": "1004",
@@ -109,6 +128,10 @@ def build_sample_state(now: float | None = None) -> AppState:
                 "top_heroes": [
                     {"hero_id": 1053, "wins": 11, "losses": 9},  # Emma Frost
                     {"hero_id": 1035, "wins": 7, "losses": 8},   # Venom
+                ],
+                "proficiency": [
+                    {"hero_id": 1053, "level": 18, "points": 490},
+                    {"hero_id": 1035, "level": 15, "points": 360},
                 ],
             },
             "1005": {
@@ -124,6 +147,10 @@ def build_sample_state(now: float | None = None) -> AppState:
                     {"hero_id": 1031, "wins": 14, "losses": 6},  # Luna Snow
                     {"hero_id": 1050, "wins": 12, "losses": 6},  # Invisible Woman
                 ],
+                "proficiency": [
+                    {"hero_id": 1031, "level": 27, "points": 840},
+                    {"hero_id": 1050, "level": 23, "points": 690},
+                ],
             },
             "1006": {
                 "uid": "1006",
@@ -136,6 +163,10 @@ def build_sample_state(now: float | None = None) -> AppState:
                 "top_heroes": [
                     {"hero_id": 1016, "wins": 18, "losses": 8},  # Loki
                     {"hero_id": 1025, "wins": 4, "losses": 6},   # Cloak & Dagger
+                ],
+                "proficiency": [
+                    {"hero_id": 1016, "level": 25, "points": 780},
+                    {"hero_id": 1025, "level": 12, "points": 260},
                 ],
             },
             # Enemy Team (side 1) — 2 Vanguards, 2 Duelists, 2 Strategists
@@ -177,6 +208,7 @@ def build_sample_state(now: float | None = None) -> AppState:
                 "proficiency": [
                     {"hero_id": 1037, "level": 26, "points": 850},  # Lord Magneto
                     {"hero_id": 1011, "level": 11, "points": 280},  # Normal Hulk
+                    {"hero_id": 1018, "level": 9, "points": 190},   # Normal Strange
                 ],
             },
             "2003": {
@@ -191,6 +223,11 @@ def build_sample_state(now: float | None = None) -> AppState:
                     {"hero_id": 1045, "wins": 11, "losses": 5},  # Namor (Anti-dive counter!)
                     {"hero_id": 1014, "wins": 9, "losses": 4},   # The Punisher (Counters Groot + Iron Man!)
                     {"hero_id": 1024, "wins": 4, "losses": 7},   # Hela (weaker than Ally Hela)
+                ],
+                "proficiency": [
+                    {"hero_id": 1045, "level": 21, "points": 630},
+                    {"hero_id": 1014, "level": 17, "points": 440},
+                    {"hero_id": 1024, "level": 9, "points": 180},
                 ],
             },
             "2004": {
@@ -223,6 +260,10 @@ def build_sample_state(now: float | None = None) -> AppState:
                     # Smaller dropoff: Invisible Woman + solid Cloak & Dagger backup
                     {"hero_id": 1050, "wins": 12, "losses": 7},  # Invisible Woman
                     {"hero_id": 1025, "wins": 8, "losses": 9},   # Cloak & Dagger
+                ],
+                "proficiency": [
+                    {"hero_id": 1050, "level": 19, "points": 540},
+                    {"hero_id": 1025, "level": 14, "points": 320},
                 ],
             },
             "2006": {
@@ -351,17 +392,17 @@ def build_sample_state(now: float | None = None) -> AppState:
     }
 
     profiles_by_uid = {
-        "1001": _profile("1001", 22, 5210.0, "S10.5", ts),  # Eternity
-        "1002": _profile("1002", 21, 5045.0, "S11", ts),    # Celestial 1
-        "1003": _profile("1003", 20, 4960.0, "S10", ts),    # Celestial 2
-        "1004": _profile("1004", 19, 4880.0, "S9.5", ts),   # Celestial 3
-        "1005": _profile("1005", 22, 5140.0, "S11", ts),    # Eternity
-        "1006": _profile("1006", 20, 4920.0, "S10.5", ts),  # Celestial 2
-        "2001": _profile("2001", 23, 5420.0, "S10.5", ts),  # One Above All
-        "2002": _profile("2002", 22, 5180.0, "S11", ts),    # Eternity
-        "2003": _profile("2003", 21, 5055.0, "S10", ts),    # Celestial 1
-        "2004": _profile("2004", 21, 5075.0, "S11", ts),    # Celestial 1
-        "2005": _profile("2005", 19, 4860.0, "S9", ts),     # Celestial 3
+        "1001": _profile("1001", 22, 5210.0, "S10.5", ts, account_level=68),  # Eternity
+        "1002": _profile("1002", 21, 5045.0, "S11", ts, account_level=54),    # Celestial 1
+        "1003": _profile("1003", 20, 4960.0, "S10", ts, account_level=72),    # Celestial 2
+        "1004": _profile("1004", 19, 4880.0, "S9.5", ts, account_level=45),   # Celestial 3
+        "1005": _profile("1005", 22, 5140.0, "S11", ts, account_level=81),    # Eternity
+        "1006": _profile("1006", 20, 4920.0, "S10.5", ts, account_level=63),  # Celestial 2
+        "2001": _profile("2001", 23, 5420.0, "S10.5", ts, account_level=94),  # One Above All
+        "2002": _profile("2002", 22, 5180.0, "S11", ts, account_level=77),    # Eternity
+        "2003": _profile("2003", 21, 5055.0, "S10", ts, account_level=58),    # Celestial 1
+        "2004": _profile("2004", 21, 5075.0, "S11", ts, account_level=66),    # Celestial 1
+        "2005": _profile("2005", 19, 4860.0, "S9", ts, account_level=49),     # Celestial 3
     }
 
     return AppState(
@@ -383,3 +424,32 @@ def build_sample_state(now: float | None = None) -> AppState:
         recent_loaded_count=len(recent_by_uid),
         recent_target_count=11,
     )
+
+
+def build_sample_current_picks(now: float | None = None) -> Dict[str, CurrentHeroPick]:
+    """Return realistic sample currently-played heroes for Sample UI preview."""
+    ts = time.time() if now is None else now
+    return {
+        # Your Team (all 6 detected via Tab)
+        "1001": CurrentHeroPick(hero_id=1024, source="auto", updated_at=ts, is_lord=True, confidence=0.95),
+        "1002": CurrentHeroPick(hero_id=1048, source="auto", updated_at=ts, is_lord=False, confidence=0.94),
+        "1003": CurrentHeroPick(hero_id=1027, source="auto", updated_at=ts, is_lord=False, confidence=0.96),
+        "1004": CurrentHeroPick(hero_id=1053, source="auto", updated_at=ts, is_lord=False, confidence=0.92),
+        "1005": CurrentHeroPick(hero_id=1031, source="auto", updated_at=ts, is_lord=False, confidence=0.93),
+        "1006": CurrentHeroPick(hero_id=1016, source="auto", updated_at=ts, is_lord=False, confidence=0.95),
+        # Enemy Team (5 detected, 1 hidden player left undetected)
+        "2001": CurrentHeroPick(hero_id=1036, source="auto", updated_at=ts, is_lord=True, confidence=0.91),
+        "2002": CurrentHeroPick(hero_id=1037, source="auto", updated_at=ts, is_lord=True, confidence=0.92),
+        "2003": CurrentHeroPick(hero_id=1014, source="auto", updated_at=ts, is_lord=False, confidence=0.95),
+        "2004": CurrentHeroPick(hero_id=1031, source="auto", updated_at=ts, is_lord=True, confidence=0.90),
+        "2005": CurrentHeroPick(hero_id=1050, source="auto", updated_at=ts, is_lord=False, confidence=0.94),
+    }
+
+
+def build_sample_teammate_hovers(now: float | None = None) -> Dict[str, CurrentHeroPick]:
+    """Return realistic sample Pick/Ban teammate hovers (showcasing Ban #1 & #4 hover warnings/avoidance)."""
+    ts = time.time() if now is None else now
+    return {
+        "1002": CurrentHeroPick(hero_id=1036, source="hover", updated_at=ts, is_lord=False, confidence=0.93),  # AllyDiveDPS hovering Spider-Man
+        "1005": CurrentHeroPick(hero_id=1031, source="hover", updated_at=ts, is_lord=False, confidence=0.94),  # FlexSupport hovering Luna Snow
+    }

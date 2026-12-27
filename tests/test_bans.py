@@ -6,6 +6,7 @@ import unittest
 from typing import Dict, List, Optional, Tuple
 
 from app.bans import analyze_bans
+from app.config import BanWeights
 from app.constants import avatar_url, build_rank_info, get_hero
 from app.sample_data import build_sample_state
 from app.models import (
@@ -292,13 +293,133 @@ class TestBans(unittest.TestCase):
         self.assertEqual(len(sample.live_game.teams), 2)
         self.assertEqual(len(sample.live_game.teams[0].members), 6)
         self.assertEqual(len(sample.live_game.teams[1].members), 6)
+
+        # Default (max_h2h_per_player=1): each ally triggers at most 1 H2H (their largest gap)
         analysis = analyze_bans(sample.live_game, sample.recent_by_uid, sample.profiles_by_uid)
         self.assertEqual(len(analysis.primary_bans), 2)
         self.assertGreaterEqual(len(analysis.counter_bans), 2)
+        per_ally_counts: Dict[str, int] = {}
+        for h in analysis.head_to_heads:
+            for a in h.ally_players:
+                per_ally_counts[a.member.entry_key] = per_ally_counts.get(a.member.entry_key, 0) + 1
+        self.assertTrue(all(cnt <= 1 for cnt in per_ally_counts.values()), f"Expected <=1 H2H per ally: {per_ally_counts}")
         verdicts = {h.verdict for h in analysis.head_to_heads}
         self.assertIn("avoid", verdicts)
         self.assertIn("ban_enemy_diff", verdicts)
-        self.assertIn("ban_ally_flex", verdicts)
+
+        # Raising cap to 2 allows FlexSupport to hold both Luna Snow (ban_ally_flex) and Invisible Woman
+        analysis_2 = analyze_bans(
+            sample.live_game,
+            sample.recent_by_uid,
+            sample.profiles_by_uid,
+            ban_weights=BanWeights(max_h2h_per_player=2),
+        )
+        verdicts_2 = {h.verdict for h in analysis_2.head_to_heads}
+        self.assertIn("avoid", verdicts_2)
+        self.assertIn("ban_enemy_diff", verdicts_2)
+        self.assertIn("ban_ally_flex", verdicts_2)
+
+    def test_max_h2h_per_player_picks_largest_gap_and_respects_custom_limit(self) -> None:
+        # CarryAlly overlaps with enemies on 3 heroes with distinct rating gaps:
+        #   - Cloak & Dagger (1025): huge gap (Ally 80% WR OAA vs weak Enemy 35% WR) -> #1 gap
+        #   - Gambit (1058): medium gap (Ally 70% WR vs Enemy 55% WR) -> #2 gap
+        #   - Luna Snow (1031): tiny gap (Ally 60% WR vs Enemy 60% WR, same rank) -> #3 gap
+        # Ally2 overlaps on Hela (1024) and must independently get their own 1 H2H.
+        allies = [
+            _member(
+                "1",
+                "CarryAlly",
+                0,
+                60,
+                46,
+                14,
+                (
+                    _season_hero(1025, 18, 2, 60),  # Cloak & Dagger: high rating
+                    _season_hero(1058, 15, 5, 60),  # Gambit: high rating
+                    _season_hero(1031, 12, 8, 60),  # Luna Snow: solid rating
+                ),
+                rank_level=22,
+                rank_score=5200.0,
+            ),
+            _member(
+                "2",
+                "Ally2",
+                0,
+                40,
+                28,
+                12,
+                (_season_hero(1024, 18, 4, 40),),  # Hela
+                rank_level=19,
+                rank_score=4850.0,
+            ),
+        ]
+        enemies = [
+            _member(
+                "10",
+                "WeakCD",
+                1,
+                40,
+                16,
+                24,
+                (_season_hero(1025, 7, 13, 40),),  # Cloak & Dagger: huge gap vs CarryAlly
+                rank_level=16,
+                rank_score=4500.0,
+            ),
+            _member(
+                "11",
+                "MidGambit",
+                1,
+                40,
+                22,
+                18,
+                (_season_hero(1058, 12, 8, 40),),  # Gambit: medium gap vs CarryAlly
+                rank_level=19,
+                rank_score=4850.0,
+            ),
+            _member(
+                "12",
+                "EqualLuna",
+                1,
+                60,
+                44,
+                16,
+                (_season_hero(1031, 13, 7, 60),),  # Luna Snow: tiny gap vs CarryAlly
+                rank_level=22,
+                rank_score=5180.0,
+            ),
+            _member(
+                "13",
+                "EnemyHela",
+                1,
+                40,
+                20,
+                20,
+                (_season_hero(1024, 10, 10, 40),),  # Hela: overlaps with Ally2
+                rank_level=18,
+                rank_score=4700.0,
+            ),
+        ]
+        game = _live_game(allies, enemies)
+
+        # Default cap = 1: CarryAlly keeps ONLY Cloak & Dagger (largest gap); Ally2 keeps Hela
+        a1 = analyze_bans(game, ban_weights=BanWeights(max_h2h_per_player=1))
+        h2h_ids_1 = {h.hero_id for h in a1.head_to_heads}
+        self.assertIn(1025, h2h_ids_1)   # CarryAlly's #1 largest gap
+        self.assertIn(1024, h2h_ids_1)   # Ally2's own H2H
+        self.assertNotIn(1058, h2h_ids_1)  # CarryAlly's #2 gap suppressed
+        self.assertNotIn(1031, h2h_ids_1)  # CarryAlly's #3 gap suppressed
+
+        # Cap = 2: CarryAlly keeps Cloak & Dagger + Gambit, still drops Luna Snow
+        a2 = analyze_bans(game, ban_weights=BanWeights(max_h2h_per_player=2))
+        h2h_ids_2 = {h.hero_id for h in a2.head_to_heads}
+        self.assertIn(1025, h2h_ids_2)
+        self.assertIn(1058, h2h_ids_2)
+        self.assertIn(1024, h2h_ids_2)
+        self.assertNotIn(1031, h2h_ids_2)
+
+        # Cap = 0: disables H2H completely
+        a0 = analyze_bans(game, ban_weights=BanWeights(max_h2h_per_player=0))
+        self.assertEqual(len(a0.head_to_heads), 0)
 
     def test_support_flexibility_bans_enemy_with_largest_dropoff_and_protects_ally_backup(self) -> None:
         """User scenario: Ally 1 plays Luna + IW, Ally 2 plays Loki; Enemy 1 plays Luna (huge dropoff),
@@ -482,6 +603,56 @@ class TestBans(unittest.TestCase):
         self.assertNotIn(1024, counter_ids)
         # Angela (1056) IS still recommended because no ally dominates Angela and AllyFlyerOTP can't swap
         self.assertIn(1056, counter_ids)
+
+    def test_teammate_hover_modes_avoid_warn_ignore_and_deadpool_canonical(self) -> None:
+        allies = [
+            _member("1", "Me", 0, 40, 22, 18, (_season_hero(1018, 16, 12, 40),), rank_level=19, rank_score=4850.0),
+            _member("2", "AllyDP", 0, 40, 22, 18, (_season_hero(1048, 14, 12, 40),), rank_level=19, rank_score=4850.0),
+        ]
+        enemies = [
+            # Top enemy plays Tankpool (10571 -> canonical Deadpool 1057)
+            _member("10", "EnemyDP", 1, 40, 30, 10, (_season_hero(10571, 22, 5, 40),), rank_level=20, rank_score=4960.0),
+            _member("11", "EnemyHela", 1, 40, 26, 14, (_season_hero(1024, 18, 8, 40),), rank_level=19, rank_score=4870.0),
+            _member("12", "EnemyLuna", 1, 40, 25, 15, (_season_hero(1031, 17, 9, 40),), rank_level=19, rank_score=4860.0),
+        ]
+        live = _live_game(allies, enemies)
+        # Teammate hovers Stratpool (10573 -> canonical Deadpool 1057!)
+        hovers = {10573: ["AllyDP"]}
+
+        # 1. Mode "warn": Deadpool stays Ban #1 AND carries hover_warning=True + hovered_by_allies
+        res_warn = analyze_bans(
+            live,
+            ban_weights=BanWeights(teammate_hover_mode="warn"),
+            teammate_hovers=hovers,
+        )
+        self.assertEqual(res_warn.primary_bans[0].hero_id, 1057)
+        self.assertTrue(res_warn.primary_bans[0].hover_warning)
+        self.assertEqual(res_warn.primary_bans[0].hovered_by_allies, ("AllyDP",))
+        self.assertFalse(res_warn.primary_bans[1].hover_warning)
+        self.assertEqual(res_warn.avoided_hover_heroes, ())
+
+        # 2. Mode "avoid": Deadpool is NOT banned; Hela promoted to #1 and Deadpool listed in avoided_hover_heroes
+        res_avoid = analyze_bans(
+            live,
+            ban_weights=BanWeights(teammate_hover_mode="avoid"),
+            teammate_hovers=hovers,
+        )
+        rec_ids_avoid = [r.hero_id for r in list(res_avoid.primary_bans) + list(res_avoid.backup_bans)]
+        self.assertNotIn(1057, rec_ids_avoid)
+        self.assertEqual(res_avoid.primary_bans[0].hero_id, 1024)
+        self.assertEqual(len(res_avoid.avoided_hover_heroes), 1)
+        self.assertEqual(res_avoid.avoided_hover_heroes[0][0], 1057)
+        self.assertEqual(res_avoid.avoided_hover_heroes[0][2], ("AllyDP",))
+
+        # 3. Mode "ignore": Deadpool stays Ban #1 with NO warning icon and nothing avoided
+        res_ignore = analyze_bans(
+            live,
+            ban_weights=BanWeights(teammate_hover_mode="ignore"),
+            teammate_hovers=hovers,
+        )
+        self.assertEqual(res_ignore.primary_bans[0].hero_id, 1057)
+        self.assertFalse(res_ignore.primary_bans[0].hover_warning)
+        self.assertEqual(res_ignore.avoided_hover_heroes, ())
 
 
 if __name__ == "__main__":

@@ -27,7 +27,7 @@ from .models import (
     parse_live_game,
 )
 
-CACHE_SCHEMA_VERSION = 1
+CACHE_SCHEMA_VERSION = 2
 
 # TTLs in seconds
 PROFILE_CACHE_TTL_SECONDS = 86400.0  # 24h — all-season peak rank rarely changes
@@ -272,6 +272,7 @@ class ApiResponseCache:
                 "sn": extras.peak_season_label,
                 "cw": extras.comp_wins,
                 "cl": extras.comp_losses,
+                "lv": extras.level,
             }
 
         recent_out: Dict[str, Any] = {}
@@ -334,6 +335,7 @@ class ApiResponseCache:
                     peak_season_label=str(item["sn"]) if isinstance(item.get("sn"), str) else None,
                     comp_wins=int(item["cw"]) if isinstance(item.get("cw"), int) else None,
                     comp_losses=int(item["cl"]) if isinstance(item.get("cl"), int) else None,
+                    level=int(item["lv"]) if isinstance(item.get("lv"), int) else None,
                     fetched_at=float(ts),
                 )
                 self._profiles[str(uid)] = (float(ts), extras, bool(item.get("n", False)))

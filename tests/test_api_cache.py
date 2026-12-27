@@ -47,6 +47,7 @@ class TestApiCacheAndGovernor(unittest.TestCase):
                 peak_season_label="S10.5",
                 comp_wins=30,
                 comp_losses=15,
+                level=74,
                 fetched_at=now,
             )
             cache1.put_profile(extras, now_wall=now)
@@ -96,6 +97,7 @@ class TestApiCacheAndGovernor(unittest.TestCase):
             assert p is not None
             self.assertEqual(p.peak_rank_info.display_name, "Eternity")  # type: ignore[union-attr]
             self.assertEqual(p.peak_season_label, "S10.5")
+            self.assertEqual(p.level, 74)
 
             # Recent matches stay valid up to 60m when (wins, losses, games) fingerprint is UNCHANGED
             r_same = cache2.get_recent(

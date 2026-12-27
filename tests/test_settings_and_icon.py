@@ -168,6 +168,7 @@ class TestSettingsAndIcon(unittest.TestCase):
             loaded_legacy = mgr.load()
             self.assertEqual(loaded_legacy.text_scale, 1.0)
             self.assertEqual(loaded_legacy.ban_weights, BanWeights())
+            self.assertEqual(loaded_legacy.ban_weights.max_h2h_per_player, 1)
             self.assertIsNone(loaded_legacy.counter_matchups)
             self.assertTrue(loaded_legacy.always_on_top)
 
@@ -193,6 +194,7 @@ class TestSettingsAndIcon(unittest.TestCase):
                     enemy_dropoff=30.0,
                     enhanced_teamup=20.0,
                     ally_protection=15.0,
+                    max_h2h_per_player=3,
                 ),
                 counter_matchups=custom_counters,
             )
@@ -206,6 +208,7 @@ class TestSettingsAndIcon(unittest.TestCase):
             self.assertEqual(reloaded.ban_weights.enemy_dropoff, 30.0)
             self.assertEqual(reloaded.ban_weights.enhanced_teamup, 20.0)
             self.assertEqual(reloaded.ban_weights.ally_protection, 15.0)
+            self.assertEqual(reloaded.ban_weights.max_h2h_per_player, 3)
             self.assertEqual(reloaded.counter_matchups, custom_counters)
 
             # Explicitly empty counter map {} must persist as empty, not revert to defaults
@@ -223,6 +226,7 @@ class TestSettingsAndIcon(unittest.TestCase):
                         "peak_rank": -50,
                         "hero_rating_weight": 250.0,
                         "ally_protection": 999.0,
+                        "max_h2h_per_player": 99,
                     },
                 }),
                 encoding="utf-8",
@@ -232,6 +236,7 @@ class TestSettingsAndIcon(unittest.TestCase):
             self.assertEqual(clamped.ban_weights.peak_rank, 0.0)
             self.assertEqual(clamped.ban_weights.hero_rating_weight, 100.0)
             self.assertEqual(clamped.ban_weights.ally_protection, 100.0)
+            self.assertEqual(clamped.ban_weights.max_h2h_per_player, 20)
 
             cfg_path.write_text(json.dumps({"text_scale": 0.1}), encoding="utf-8")
             self.assertEqual(mgr.load().text_scale, TEXT_SCALE_MIN)
@@ -588,6 +593,105 @@ class TestSettingsAndIcon(unittest.TestCase):
                 self.assertEqual(resolve_assets_dir(), fake_internal / "assets")
                 self.assertEqual(resolve_app_data_dir(), fake_exe_dir.resolve())
                 self.assertEqual(ConfigManager().path, fake_exe_dir.resolve() / "config.json")
+
+    def test_settings_view_max_h2h_input_field_stepper_and_reset(self) -> None:
+        import gc
+        import tkinter as tk
+
+        from app.api import IconCache
+        from app.settings_view import SettingsView
+
+        root = tk.Tk()
+        root.withdraw()
+        ic = IconCache()
+        saved: List[AppConfig] = []
+        view: Optional[SettingsView] = None
+        try:
+            view = SettingsView(
+                parent=root,
+                config=AppConfig(ban_weights=BanWeights(max_h2h_per_player=1)),
+                icon_cache=ic,
+                on_live_preview=lambda _c: None,
+                on_save=saved.append,
+                on_cancel=lambda _c: None,
+                initial_tab="weights",
+            )
+            view.pack(fill="both", expand=True)
+            root.update_idletasks()
+
+            # Default value is 1
+            self.assertEqual(view._h2h_var.get(), "1")
+            self.assertEqual(view._draft.ban_weights.max_h2h_per_player, 1)
+
+            # Typing "3" into the input field updates draft live
+            view._h2h_var.set("3")
+            root.update_idletasks()
+            self.assertEqual(view._draft.ban_weights.max_h2h_per_player, 3)
+
+            # Stepper buttons decrement & increment cleanly and clamp at 0
+            view._step_max_h2h(-1)
+            self.assertEqual(view._draft.ban_weights.max_h2h_per_player, 2)
+            self.assertEqual(view._h2h_var.get(), "2")
+
+            view._h2h_var.set("0")
+            root.update_idletasks()
+            self.assertEqual(view._draft.ban_weights.max_h2h_per_player, 0)
+            view._step_max_h2h(-1)
+            self.assertEqual(view._draft.ban_weights.max_h2h_per_player, 0)
+
+            # Reset Weights restores default 1
+            view._apply_weight_preset(BanWeights(), reset_h2h=True)
+            self.assertEqual(view._draft.ban_weights.max_h2h_per_player, 1)
+            self.assertEqual(view._h2h_var.get(), "1")
+
+            # Typing 4 and saving emits updated config
+            view._h2h_var.set("4")
+            # Switching teammate hover mode updates draft and persists cleanly
+            self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "warn")
+            view._set_teammate_hover_mode("avoid")
+            self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "avoid")
+            view._set_teammate_hover_mode("ignore")
+            self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "ignore")
+            # Reset restores default "warn"
+            view._apply_weight_preset(BanWeights(), reset_h2h=True)
+            self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "warn")
+            view._h2h_var.set("4")
+            view._set_teammate_hover_mode("avoid")
+            view._handle_save()
+            self.assertEqual(len(saved), 1)
+            self.assertEqual(saved[0].ban_weights.max_h2h_per_player, 4)
+            self.assertEqual(saved[0].ban_weights.teammate_hover_mode, "avoid")
+        finally:
+            if view is not None:
+                try:
+                    view.cleanup()
+                    view.destroy()
+                except tk.TclError:
+                    pass
+                view = None
+            ic.close()
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+            gc.collect()
+
+    def test_deadpool_role_icons_are_distinct_across_vanguard_duelist_strategist(self) -> None:
+        # Both normal and lord icon sets must have distinct role-badged portraits for 10571/10572/10573
+        for kind in ("normal", "lord"):
+            base_bytes = (ASSETS_DIR / "heroes" / kind / "deadpool.png").read_bytes()
+            tank_bytes = (ASSETS_DIR / "heroes" / kind / "tankpool.png").read_bytes()
+            dps_bytes = (ASSETS_DIR / "heroes" / kind / "dpspool.png").read_bytes()
+            strat_bytes = (ASSETS_DIR / "heroes" / kind / "stratpool.png").read_bytes()
+            unique_payloads = {base_bytes, tank_bytes, dps_bytes, strat_bytes}
+            self.assertEqual(
+                len(unique_payloads),
+                4,
+                f"Deadpool {kind} role variants must all be distinct images",
+            )
+            for slug in ("tankpool", "dpspool", "stratpool"):
+                with Image.open(ASSETS_DIR / "heroes" / kind / f"{slug}.png") as im:
+                    self.assertEqual(im.size, (128, 128))
 
 
 if __name__ == "__main__":

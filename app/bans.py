@@ -63,6 +63,8 @@ class _ResolvedWeights:
     enemy_dropoff: float
     ally_protection: float
     enhanced_teamup_max: float
+    max_h2h_per_player: int
+    teammate_hover_mode: str
 
     @classmethod
     def from_ban_weights(cls, weights: Optional[BanWeights]) -> "_ResolvedWeights":
@@ -94,6 +96,8 @@ class _ResolvedWeights:
             enemy_dropoff=drop_mult,
             ally_protection=ally_mult,
             enhanced_teamup_max=teamup_max,
+            max_h2h_per_player=w.max_h2h_per_player,
+            teammate_hover_mode=w.teammate_hover_mode,
         )
 
 
@@ -274,6 +278,8 @@ class BanRecommendation:
     ally_backup_name: Optional[str] = None
     teamup_synergies: Tuple[TeamUpSynergy, ...] = ()
     teamup_bonus: float = 0.0
+    hovered_by_allies: Tuple[str, ...] = ()
+    hover_warning: bool = False
 
     @property
     def primary_enemy(self) -> PlayerHeroProfile:
@@ -300,6 +306,8 @@ class CounterPickBan:
     enemy_dropoff: float
     ally_dropoff: float
     reason: str
+    hovered_by_allies: Tuple[str, ...] = ()
+    hover_warning: bool = False
 
     @property
     def primary_enemy(self) -> PlayerHeroProfile:
@@ -319,6 +327,7 @@ class BanAnalysis:
     players_with_recent: int
     total_tracked_players: int
     counter_bans: Tuple[CounterPickBan, ...] = ()
+    avoided_hover_heroes: Tuple[Tuple[int, str, Tuple[str, ...]], ...] = ()
 
     @property
     def has_recommendations(self) -> bool:
@@ -1225,6 +1234,7 @@ def analyze_bans(
     max_counter_bans: int = 4,
     ban_weights: Optional[BanWeights] = None,
     counter_matchups: Optional[Mapping[int, Mapping[int, Tuple[str, float]]]] = None,
+    teammate_hovers: Optional[Mapping[int, Sequence[str]]] = None,
 ) -> BanAnalysis:
     """Compute nuanced ban recommendations, sequential substitution equity, H2H conflicts, and Counter Picks."""
     if len(live_game.teams) < 2:
@@ -1239,6 +1249,20 @@ def analyze_bans(
         )
 
     weights = _ResolvedWeights.from_ban_weights(ban_weights)
+    hover_mode = weights.teammate_hover_mode
+    normalized_hovers: Dict[int, Tuple[str, ...]] = {}
+    if teammate_hovers and hover_mode != "ignore":
+        temp_hovers: Dict[int, List[str]] = {}
+        for raw_hid, raw_names in teammate_hovers.items():
+            cid = canonical_ban_hero_id(int(raw_hid))
+            bucket = temp_hovers.setdefault(cid, [])
+            for nm in raw_names:
+                clean = str(nm).strip()
+                if clean and clean not in bucket:
+                    bucket.append(clean)
+            if not bucket:
+                bucket.append("Teammate")
+        normalized_hovers = {cid: tuple(names) for cid, names in temp_hovers.items()}
     active_counters: Mapping[int, Mapping[int, Tuple[str, float]]] = (
         COUNTER_MATCHUPS if counter_matchups is None else counter_matchups
     )
@@ -1334,6 +1358,34 @@ def analyze_bans(
         item[0]: (item[1], item[2], item[3], item[4]) for item in raw_candidates
     }
 
+    # Select up to `weights.max_h2h_per_player` allowed H2H heroes per ally player
+    # ranked by the largest rating gap |ally - enemy| against any enemy on that hero.
+    def _allowed_h2h_heroes_by_ally(banned_set: Set[int]) -> Dict[str, Set[int]]:
+        cap = weights.max_h2h_per_player
+        if cap <= 0:
+            return {}
+        per_ally: Dict[str, List[Tuple[float, float, int, int]]] = {}
+        for hid, _raw_val, _e_drop0, _e_bk0, e_players in raw_candidates:
+            if hid in banned_set:
+                continue
+            e_score = _team_hero_score(e_players)
+            raw_rank = raw_rank_by_hero[hid]
+            if not ((raw_rank <= TOP_ENEMY_CONFLICT_WINDOW) or (e_score >= MIN_CONFLICT_ENEMY_SCORE)):
+                continue
+            for a_prof in ally_by_hero.get(hid, ()):
+                if not _is_ally_conflict_player(a_prof):
+                    continue
+                largest_gap = max(abs(a_prof.impact_score - e_prof.impact_score) for e_prof in e_players)
+                peak_rating = max(a_prof.impact_score, e_players[0].impact_score)
+                per_ally.setdefault(a_prof.member.entry_key, []).append(
+                    (round(largest_gap, 3), peak_rating, -raw_rank, hid)
+                )
+        allowed: Dict[str, Set[int]] = {}
+        for ak, items in per_ally.items():
+            items.sort(key=lambda t: (t[0], t[1], t[2], -t[3]), reverse=True)
+            allowed[ak] = {t[3] for t in items[:cap]}
+        return allowed
+
     # Helper: evaluate banning hero `hid` given an already-selected `banned_set`
     def _eval_marginal(
         hid: int,
@@ -1343,6 +1395,7 @@ def analyze_bans(
         cur_ally_val: float,
         cur_ally_assign: Mapping[str, Optional[int]],
         cur_enemy_best: Mapping[str, float],
+        allowed_h2h_by_ally: Mapping[str, Set[int]],
     ) -> Tuple[float, float, float, Optional[str], Optional[str], str, bool, List[PlayerHeroProfile], float, Tuple[TeamUpSynergy, ...]]:
         e_players = enemy_by_hero[hid]
         e_score = _team_hero_score(e_players)
@@ -1358,7 +1411,11 @@ def analyze_bans(
             hid, banned_set, enemy_by_hero, cur_enemy_best, weights.enhanced_teamup_max
         )
 
-        matching_allies = [p for p in ally_by_hero.get(hid, []) if _is_ally_conflict_player(p)]
+        matching_allies = [
+            p
+            for p in ally_by_hero.get(hid, [])
+            if _is_ally_conflict_player(p) and hid in allowed_h2h_by_ally.get(p.member.entry_key, ())
+        ]
         raw_rank = raw_rank_by_hero[hid]
         in_conflict_window = (raw_rank <= TOP_ENEMY_CONFLICT_WINDOW) or (e_score >= MIN_CONFLICT_ENEMY_SCORE)
 
@@ -1416,11 +1473,65 @@ def analyze_bans(
         adj = round(_clamp(enemy_val - 0.50 * ally_prot * a_drop, 0.0, 100.0), 1)
         return (adj, e_drop, a_drop, e_backup, None, "uncontested", False, [], tu_bonus, tu_synergies)
 
+    # Helper to construct a HeroHeadToHead record cleanly
+    def _build_h2h_record(
+        hid: int,
+        e_players: Sequence[PlayerHeroProfile],
+        m_allies: Sequence[PlayerHeroProfile],
+        adj_val: float,
+        e_drop: float,
+        a_drop: float,
+        e_bk: Optional[str],
+        a_bk: Optional[str],
+        verdict: str,
+        v_label: str,
+        reason: str,
+        final_ban_rank: Optional[int] = None,
+    ) -> HeroHeadToHead:
+        primary_e = e_players[0]
+        primary_a = m_allies[0]
+        e_score = _team_hero_score(e_players)
+        a_score = _team_hero_score(m_allies)
+        impact_diff = round(e_score - a_score, 1)
+        raw_rank = raw_rank_by_hero[hid]
+        return HeroHeadToHead(
+            hero_id=hid,
+            hero_name=primary_e.hero_name,
+            icon_url=primary_e.icon_url,
+            roles=primary_e.roles,
+            ally_players=tuple(m_allies),
+            enemy_players=tuple(e_players),
+            ally_score=a_score,
+            enemy_score=e_score,
+            adjusted_score=adj_val,
+            impact_diff=impact_diff,
+            season_pr_diff_pp=_diff_pr_pp(primary_e.season_play_rate, primary_a.season_play_rate),
+            season_wr_diff_pp=_diff_int(primary_e.season_winrate, primary_a.season_winrate),
+            recent_pr_diff_pp=_diff_pr_pp(
+                primary_e.recent_play_rate if primary_e.has_recent_data else None,
+                primary_a.recent_play_rate if primary_a.has_recent_data else None,
+            ),
+            recent_wr_diff_pp=_diff_int(primary_e.recent_winrate, primary_a.recent_winrate),
+            effective_pr_diff_pp=_diff_pr_pp(primary_e.effective_play_rate, primary_a.effective_play_rate),
+            effective_wr_diff_pp=_diff_int(primary_e.effective_winrate, primary_a.effective_winrate),
+            season_games_diff=primary_e.season_games - primary_a.season_games,
+            raw_enemy_rank=raw_rank,
+            final_ban_rank=final_ban_rank,
+            verdict=verdict,
+            verdict_label=v_label,
+            reason=reason,
+            enemy_dropoff=e_drop,
+            ally_dropoff=a_drop,
+            enemy_backup_name=e_bk,
+            ally_backup_name=a_bk,
+        )
+
     # Step 1: Record baseline Head-to-Head conflicts (evaluated at B=∅ first, updated as sequential bans lock in)
+    base_allowed_h2h = _allowed_h2h_heroes_by_ally(set())
     h2h_by_hero: Dict[int, HeroHeadToHead] = {}
     for hid, _raw_val, _e_drop0, _e_bk0, e_players in raw_candidates:
         adj0, e_drop, a_drop, e_bk, a_bk, verdict, _avoid, m_allies, _tu_b0, _tu_s0 = _eval_marginal(
-            hid, set(), base_enemy_val, base_enemy_assign, base_ally_val, base_ally_assign, base_enemy_best
+            hid, set(), base_enemy_val, base_enemy_assign, base_ally_val, base_ally_assign, base_enemy_best, base_allowed_h2h
         )
         if not m_allies:
             continue
@@ -1429,7 +1540,6 @@ def analyze_bans(
         e_score = _team_hero_score(e_players)
         a_score = _team_hero_score(m_allies)
         impact_diff = round(e_score - a_score, 1)
-        raw_rank = raw_rank_by_hero[hid]
 
         if verdict == "avoid":
             v_label = "AVOID BAN · ALLY FAVORED"
@@ -1445,36 +1555,8 @@ def analyze_bans(
             v_label = "CONTESTED · REDUCED PRIORITY"
             reason = f"Close matchup ({primary_e.member.name} vs {primary_a.member.name}, Enemy drop -{round(e_drop)} vs Ally -{round(a_drop)})"
 
-        h2h_by_hero[hid] = HeroHeadToHead(
-            hero_id=hid,
-            hero_name=primary_e.hero_name,
-            icon_url=primary_e.icon_url,
-            roles=primary_e.roles,
-            ally_players=tuple(m_allies),
-            enemy_players=tuple(e_players),
-            ally_score=a_score,
-            enemy_score=e_score,
-            adjusted_score=adj0,
-            impact_diff=impact_diff,
-            season_pr_diff_pp=_diff_pr_pp(primary_e.season_play_rate, primary_a.season_play_rate),
-            season_wr_diff_pp=_diff_int(primary_e.season_winrate, primary_a.season_winrate),
-            recent_pr_diff_pp=_diff_pr_pp(
-                primary_e.recent_play_rate if primary_e.has_recent_data else None,
-                primary_a.recent_play_rate if primary_a.has_recent_data else None,
-            ),
-            recent_wr_diff_pp=_diff_int(primary_e.recent_winrate, primary_a.recent_winrate),
-            effective_pr_diff_pp=_diff_pr_pp(primary_e.effective_play_rate, primary_a.effective_play_rate),
-            effective_wr_diff_pp=_diff_int(primary_e.effective_winrate, primary_a.effective_winrate),
-            season_games_diff=primary_e.season_games - primary_a.season_games,
-            raw_enemy_rank=raw_rank,
-            final_ban_rank=None,
-            verdict=verdict,
-            verdict_label=v_label,
-            reason=reason,
-            enemy_dropoff=e_drop,
-            ally_dropoff=a_drop,
-            enemy_backup_name=e_bk,
-            ally_backup_name=a_bk,
+        h2h_by_hero[hid] = _build_h2h_record(
+            hid, e_players, m_allies, adj0, e_drop, a_drop, e_bk, a_bk, verdict, v_label, reason
         )
 
     # Step 2: Sequential greedy optimal selection across Ban #1..#(max_primary + max_backup).
@@ -1483,7 +1565,17 @@ def analyze_bans(
     # - Ban #2 never strips a flexible teammate's last remaining hero after Ban #1, and
     # - Backup #3/#4 represent true alternatives to Ban #2 with naturally monotonic equity scores.
     total_slots = max_primary_bans + max_backup_bans
-    remaining_ids = [item[0] for item in raw_candidates]
+    avoided_hover_list: List[Tuple[int, str, Tuple[str, ...]]] = []
+    if hover_mode == "avoid" and normalized_hovers:
+        remaining_ids = []
+        for item in raw_candidates:
+            cid = item[0]
+            if cid in normalized_hovers:
+                avoided_hover_list.append((cid, item[4][0].hero_name, normalized_hovers[cid]))
+            else:
+                remaining_ids.append(cid)
+    else:
+        remaining_ids = [item[0] for item in raw_candidates]
     locked_context_bans: Set[int] = set()
     recommendations: List[BanRecommendation] = []
 
@@ -1492,27 +1584,44 @@ def analyze_bans(
         cur_e_val, cur_e_assign, _ = _optimal_team_assignment(enemy_keys, enemy_pools, enemy_fallbacks, active_bans)
         cur_a_val, cur_a_assign, _ = _optimal_team_assignment(ally_keys, ally_pools, ally_fallbacks, active_bans)
         cur_e_best = _best_unbanned_enemy_ratings(active_bans)
+        cur_allowed_h2h = base_allowed_h2h if not active_bans else _allowed_h2h_heroes_by_ally(active_bans)
 
         scored_round: List[Tuple[float, int, float, int, float, float, Optional[str], Optional[str], str, List[PlayerHeroProfile], float, Tuple[TeamUpSynergy, ...]]] = []
         for hid in remaining_ids:
             adj, e_drop, a_drop, e_bk, a_bk, verdict, is_avoid, m_allies, tu_bonus, tu_syns = _eval_marginal(
-                hid, active_bans, cur_e_val, cur_e_assign, cur_a_val, cur_a_assign, cur_e_best
+                hid, active_bans, cur_e_val, cur_e_assign, cur_a_val, cur_a_assign, cur_e_best, cur_allowed_h2h
             )
-            # If banning a second hero would now strip an ally's last backup, update its H2H verdict to avoid!
+            # If banning a second hero would now strip an ally's last backup, record/update its H2H verdict to avoid!
             if is_avoid:
-                if hid in h2h_by_hero and active_bans:
-                    prev_h = h2h_by_hero[hid]
-                    if prev_h.final_ban_rank is None:
-                        h2h_by_hero[hid] = HeroHeadToHead(
-                            **{
-                                **prev_h.__dict__,
-                                "adjusted_score": adj,
-                                "ally_dropoff": a_drop,
-                                "ally_backup_name": a_bk,
-                                "verdict": "avoid",
-                                "verdict_label": "AVOID BAN · PROTECT BACKUP",
-                                "reason": f"After Ban #1, banning {prev_h.hero_name} would leave {prev_h.primary_ally.member.name} without a backup (-{round(a_drop)})",
-                            }
+                if active_bans and m_allies:
+                    if hid in h2h_by_hero:
+                        prev_h = h2h_by_hero[hid]
+                        if prev_h.final_ban_rank is None:
+                            h2h_by_hero[hid] = HeroHeadToHead(
+                                **{
+                                    **prev_h.__dict__,
+                                    "adjusted_score": adj,
+                                    "ally_dropoff": a_drop,
+                                    "ally_backup_name": a_bk,
+                                    "verdict": "avoid",
+                                    "verdict_label": "AVOID BAN · PROTECT BACKUP",
+                                    "reason": f"After Ban #1, banning {prev_h.hero_name} would leave {prev_h.primary_ally.member.name} without a backup (-{round(a_drop)})",
+                                }
+                            )
+                    else:
+                        e_players = enemy_by_hero[hid]
+                        h2h_by_hero[hid] = _build_h2h_record(
+                            hid,
+                            e_players,
+                            m_allies,
+                            adj,
+                            e_drop,
+                            a_drop,
+                            e_bk,
+                            a_bk,
+                            "avoid",
+                            "AVOID BAN · PROTECT BACKUP",
+                            f"After Ban #1, banning {e_players[0].hero_name} would leave {m_allies[0].member.name} without a backup (-{round(a_drop)})",
                         )
                 continue
             if adj < MIN_CANDIDATE_SCORE:
@@ -1536,27 +1645,36 @@ def analyze_bans(
         promoted = slot_idx < raw_rank
 
         updated_h2h: Optional[HeroHeadToHead] = None
-        if best_hid in h2h_by_hero:
-            prev_h = h2h_by_hero[best_hid]
+        if best_hid in h2h_by_hero or m_allies:
             if verdict == "ban_ally_flex":
                 v_label = f"BAN #{slot_idx} · ALLY FLEX" if slot_idx <= max_primary_bans else f"BACKUP #{slot_idx} · ALLY FLEX"
             elif verdict == "ban_enemy_diff":
                 v_label = f"BAN #{slot_idx} · ENEMY DIFF" if slot_idx <= max_primary_bans else f"BACKUP #{slot_idx} · ALLY OVERLAP"
             else:
                 v_label = f"CONTESTED · BAN #{slot_idx}" if slot_idx <= max_primary_bans else f"CONTESTED · DEMOTED #{slot_idx}"
-            updated_h2h = HeroHeadToHead(
-                **{
-                    **prev_h.__dict__,
-                    "adjusted_score": adj,
-                    "final_ban_rank": slot_idx,
-                    "verdict": verdict,
-                    "verdict_label": v_label,
-                    "enemy_dropoff": e_drop,
-                    "ally_dropoff": a_drop,
-                    "enemy_backup_name": e_bk,
-                    "ally_backup_name": a_bk,
-                }
-            )
+            if best_hid in h2h_by_hero:
+                prev_h = h2h_by_hero[best_hid]
+                updated_h2h = HeroHeadToHead(
+                    **{
+                        **prev_h.__dict__,
+                        "adjusted_score": adj,
+                        "final_ban_rank": slot_idx,
+                        "verdict": verdict,
+                        "verdict_label": v_label,
+                        "enemy_dropoff": e_drop,
+                        "ally_dropoff": a_drop,
+                        "enemy_backup_name": e_bk,
+                        "ally_backup_name": a_bk,
+                    }
+                )
+            else:
+                primary_a = m_allies[0]
+                a_score = _team_hero_score(m_allies)
+                impact_diff = round(e_score - a_score, 1)
+                reason = f"{primary_e.member.name} vs {primary_a.member.name} (Enemy {impact_diff:+.0f}, drop -{round(e_drop)})"
+                updated_h2h = _build_h2h_record(
+                    best_hid, e_players, m_allies, adj, e_drop, a_drop, e_bk, a_bk, verdict, v_label, reason, final_ban_rank=slot_idx
+                )
             h2h_by_hero[best_hid] = updated_h2h
 
         if updated_h2h is not None:
@@ -1585,6 +1703,9 @@ def analyze_bans(
             else:
                 note = "High-equity enemy carry pick"
 
+        hover_allies = normalized_hovers.get(best_hid, ())
+        is_hover_warn = hover_mode == "warn" and len(hover_allies) > 0
+
         recommendations.append(
             BanRecommendation(
                 hero_id=best_hid,
@@ -1606,6 +1727,8 @@ def analyze_bans(
                 ally_backup_name=a_bk,
                 teamup_synergies=tu_syns,
                 teamup_bonus=tu_bonus,
+                hovered_by_allies=hover_allies,
+                hover_warning=is_hover_warn,
             )
         )
 
@@ -1614,7 +1737,7 @@ def analyze_bans(
     ordered_h2hs = tuple(sorted(h2h_by_hero.values(), key=lambda h: (h.raw_enemy_rank, -h.enemy_score)))
 
     # Step 3: Counter Picks Alternative Ban Line
-    counter_bans = _compute_counter_bans(
+    raw_counter_bans = _compute_counter_bans(
         ally_keys=ally_keys,
         enemy_keys=enemy_keys,
         ally_pools=ally_pools,
@@ -1625,10 +1748,28 @@ def analyze_bans(
         base_ally_val=base_ally_val,
         base_enemy_val=base_enemy_val,
         base_ally_assign=base_ally_assign,
-        max_counter_bans=max_counter_bans,
+        max_counter_bans=max_counter_bans + (len(normalized_hovers) if hover_mode == "avoid" else 0),
         counter_matchups=active_counters,
         weights=weights,
     )
+    filtered_counters: List[CounterPickBan] = []
+    for cban in raw_counter_bans:
+        cid = canonical_ban_hero_id(cban.hero_id)
+        if hover_mode == "avoid" and cid in normalized_hovers:
+            continue
+        c_allies = normalized_hovers.get(cid, ())
+        c_warn = hover_mode == "warn" and len(c_allies) > 0
+        if c_warn:
+            cban = CounterPickBan(
+                **{
+                    **cban.__dict__,
+                    "hovered_by_allies": c_allies,
+                    "hover_warning": True,
+                }
+            )
+        filtered_counters.append(cban)
+        if len(filtered_counters) >= max_counter_bans:
+            break
 
     return BanAnalysis(
         primary_bans=primary_bans,
@@ -1637,5 +1778,6 @@ def analyze_bans(
         has_recent_data=players_with_recent > 0,
         players_with_recent=players_with_recent,
         total_tracked_players=len(trackable),
-        counter_bans=counter_bans,
+        counter_bans=tuple(filtered_counters),
+        avoided_hover_heroes=tuple(avoided_hover_list),
     )

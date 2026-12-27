@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
@@ -36,8 +37,9 @@ from .detector import LocalDetection, LocalGameDetector
 from .models import LiveGame, LiveMember, PlayerProfileExtras, PlayerRecentSummary, PlayerSummary
 
 RECENT_PAUSE_COOLDOWN_SECONDS = 120.0
-RECENT_REQUEST_SPACING_SECONDS = 1.15
-RECENT_QUICKPLAY_SPACING_SECONDS = 2.00
+RECENT_REQUEST_SPACING_SECONDS = 0.08
+RECENT_QUICKPLAY_SPACING_SECONDS = 0.10
+ENRICHMENT_MAX_WORKERS = 8
 
 MatchKey = Tuple[str, Optional[int]]
 
@@ -55,6 +57,8 @@ class AppState:
     status_message: str = "Waiting for Marvel Rivals..."
     banner_kind: Optional[str] = None  # turnstile | warning | error | None
     banner_message: Optional[str] = None
+    banner_detail: Optional[str] = None  # e.g. "waf" | "turnstile"
+    turnstile_seq: int = 0
     last_updated: Optional[float] = None
     recent_by_uid: Dict[str, PlayerRecentSummary] = field(default_factory=dict)
     profiles_by_uid: Dict[str, PlayerProfileExtras] = field(default_factory=dict)
@@ -105,6 +109,27 @@ class MatchPollerEngine:
         self._force_refresh: bool = False
         self._status_signature: Optional[Tuple[Optional[int], Optional[int], bool]] = None
         self._status_since_mono: float = 0.0
+        self._turnstile_seq: int = 0
+        self._in_turnstile: bool = False
+        self._last_turnstile_kind: str = ""
+
+    def note_external_turnstile(self, err: ApiError) -> Tuple[int, str]:
+        """Record a turnstile trigger encountered by background enrichment and return (seq, kind)."""
+        challenge_kind = err.challenge_kind or "waf"
+        if not self._in_turnstile or challenge_kind != self._last_turnstile_kind:
+            self._turnstile_seq += 1
+            self._in_turnstile = True
+            self._last_turnstile_kind = challenge_kind
+        return (self._turnstile_seq, challenge_kind)
+
+    def force_refresh(self) -> None:
+        """Clear error/turnstile backoff and schedule an immediate refresh on the next step."""
+        self._force_refresh = True
+        self._next_player_poll_mono = 0.0
+        self._match_loading_retry_mono = 0.0
+        self._backoff_seconds = 0.0
+        self._in_turnstile = False
+        self._last_turnstile_kind = ""
 
     def set_mode(self, auto_detect: bool, manual_uid: Optional[str] = None) -> None:
         cleaned = manual_uid.strip() if manual_uid else None
@@ -228,6 +253,11 @@ class MatchPollerEngine:
             wait = max(POLL_TURNSTILE_PAUSE_SECONDS, err.retry_after_seconds or 0.0)
             wait = min(600.0, wait)
             self._next_player_poll_mono = now_mono + wait
+            challenge_kind = err.challenge_kind or "waf"
+            if not self._in_turnstile or challenge_kind != self._last_turnstile_kind:
+                self._turnstile_seq += 1
+                self._in_turnstile = True
+                self._last_turnstile_kind = challenge_kind
             self._emit(
                 AppState(
                     game_running=self.state.game_running,
@@ -241,6 +271,8 @@ class MatchPollerEngine:
                     status_message=self.state.status_message,
                     banner_kind="turnstile",
                     banner_message=err.message,
+                    banner_detail=challenge_kind,
+                    turnstile_seq=self._turnstile_seq,
                     last_updated=now_wall,
                 )
             )
@@ -362,6 +394,8 @@ class MatchPollerEngine:
                     now_wall,
                 )
             self._backoff_seconds = 0.0
+            self._in_turnstile = False
+            self._last_turnstile_kind = ""
             player = res.data
             did_player_poll = True
 
@@ -476,6 +510,8 @@ class MatchPollerEngine:
             )
             if live_res.ok and live_res.data is not None:
                 self._backoff_seconds = 0.0
+                self._in_turnstile = False
+                self._last_turnstile_kind = ""
                 self._loaded_match_key = match_key
                 self._match_loading_retry_mono = 0.0
                 self._match_loading_retries = 0
@@ -621,6 +657,8 @@ class MatchPollerEngine:
             )
             if reveal_res.ok and reveal_res.data is not None:
                 self._backoff_seconds = 0.0
+                self._in_turnstile = False
+                self._last_turnstile_kind = ""
                 # Successful /live proves the match is still active — skip redundant /player heartbeat
                 self._next_player_poll_mono = now_mono + heartbeat_wait
                 self._emit(
@@ -664,6 +702,24 @@ class MatchPollerEngine:
                         )
                     )
                     return POLL_LOBBY_SECONDS
+
+        if did_player_poll and self.state.banner_kind is not None:
+            self._emit(
+                AppState(
+                    game_running=game_running,
+                    auto_detect=self.auto_detect,
+                    uid=target_uid,
+                    uid_source=uid_source,
+                    player=player,
+                    live_game=self.state.live_game,
+                    live_is_stale=False,
+                    phase="in_game",
+                    status_message=status.label,
+                    banner_kind=None,
+                    banner_message=None,
+                    last_updated=now_wall,
+                )
+            )
 
         if did_player_poll or now_mono >= self._next_player_poll_mono:
             self._next_player_poll_mono = now_mono + heartbeat_wait
@@ -741,16 +797,22 @@ class RecentMatchEnricher:
         api: RivalsDataClient,
         on_update: Callable[[Dict[str, PlayerRecentSummary], str, int, int], None],
         on_profile_update: Optional[Callable[[Dict[str, PlayerProfileExtras]], None]] = None,
+        on_batch_update: Optional[
+            Callable[[Dict[str, PlayerRecentSummary], Dict[str, PlayerProfileExtras], str, int, int], None]
+        ] = None,
         request_spacing: float = RECENT_REQUEST_SPACING_SECONDS,
         pause_cooldown: float = RECENT_PAUSE_COOLDOWN_SECONDS,
         cache: Optional[ApiResponseCache] = None,
+        max_workers: int = ENRICHMENT_MAX_WORKERS,
     ) -> None:
         self.api = api
         self.on_update = on_update
         self.on_profile_update = on_profile_update
+        self.on_batch_update = on_batch_update
         self.request_spacing = request_spacing
         self.pause_cooldown = pause_cooldown
         self.cache = cache if cache is not None else ApiResponseCache(path=None)
+        self.max_workers = max(1, int(max_workers))
 
         self._lock = threading.Lock()
         self._paused_until_mono: float = 0.0
@@ -778,7 +840,7 @@ class RecentMatchEnricher:
         """Cache peak rank / seasonal comp stats already returned by the poller's /player call."""
         if player is None or not player.uid:
             return
-        if player.peak_rank_info is None and player.comp_wins is None:
+        if player.peak_rank_info is None and player.comp_wins is None and player.level is None:
             return
         extras = PlayerProfileExtras(
             uid=player.uid,
@@ -787,6 +849,7 @@ class RecentMatchEnricher:
             peak_season_label=player.peak_season_label,
             comp_wins=player.comp_wins,
             comp_losses=player.comp_losses,
+            level=player.level,
             fetched_at=time.time(),
         )
         self.cache.put_profile(extras, is_negative=False)
@@ -868,7 +931,10 @@ class RecentMatchEnricher:
         return (result, status, loaded, target)
 
     def _profiles_needed(self, live: LiveGame) -> List[LiveMember]:
-        if self.on_profile_update is None or not hasattr(self.api, "fetch_player_profile_extras"):
+        if (
+            (self.on_profile_update is None and self.on_batch_update is None)
+            or not hasattr(self.api, "fetch_player_profile_extras")
+        ):
             return []
         members = _ordered_enrichment_members(live)
         match_id: MatchKey = (live.uid, live.start_time_seconds)
@@ -929,6 +995,10 @@ class RecentMatchEnricher:
         self._thread.start()
         return (snap, status, loaded, target)
 
+    def clear_pause(self) -> None:
+        with self._lock:
+            self._paused_until_mono = 0.0
+
     def cancel(self) -> None:
         with self._lock:
             self._generation += 1
@@ -940,6 +1010,31 @@ class RecentMatchEnricher:
         self.cancel()
         self.cache.flush()
 
+    def _emit_snapshots(self, live: LiveGame, status: str, target: int) -> None:
+        snap, _st, loaded, _tgt = self.snapshot_for_game(live)
+        p_snap = self.snapshot_profiles_for_game(live)
+        if self.on_batch_update is not None:
+            self.on_batch_update(snap, p_snap, status, loaded, target)
+            return
+        self.on_update(snap, status, loaded, target)
+        if self.on_profile_update is not None:
+            self.on_profile_update(p_snap)
+
+    @staticmethod
+    def _split_enrichment_waves(live: LiveGame, members: List[LiveMember]) -> List[List[LiveMember]]:
+        """Group ordered members into Wave 1 (Enemy Team) and Wave 2 (Ally Team)."""
+        if len(live.teams) <= 1:
+            return [members] if members else []
+        ally_uids = {m.uid for m in live.teams[0].members if m.uid}
+        enemies = [m for m in members if m.uid not in ally_uids]
+        allies = [m for m in members if m.uid in ally_uids]
+        waves: List[List[LiveMember]] = []
+        if enemies:
+            waves.append(enemies)
+        if allies:
+            waves.append(allies)
+        return waves
+
     def _run_enrichment(
         self,
         gen: int,
@@ -950,136 +1045,26 @@ class RecentMatchEnricher:
     ) -> None:
         match_id: MatchKey = (live.uid, live.start_time_seconds)
         target = len(members)
-        paused = False
-        first_request = True
-        has_governor = hasattr(self.api, "governor")
+        want_profiles = (
+            (self.on_profile_update is not None or self.on_batch_update is not None)
+            and hasattr(self.api, "fetch_player_profile_extras")
+        )
+        wave_paused = threading.Event()
+        waves = self._split_enrichment_waves(live, members)
 
-        try:
-            # Phase 1: Cached recent matches (ban recency + current win/loss streak)
-            for member in members:
-                assert member.uid is not None
-                uid = member.uid
-                fp = _member_games_fingerprint(member)
-
-                if self._stop.is_set() or cancel_evt.is_set():
-                    return
-                with self._lock:
-                    if gen != self._generation:
-                        return
-                    now_mono = time.monotonic()
-                    if self._is_paused_locked(now_mono):
-                        paused = True
-                        break
-                    if uid in self._enriched_recent_for_match.get(match_id, ()):
-                        continue
-
-                if self.cache.get_recent(uid, games_fingerprint=fp) is not None:
-                    with self._lock:
-                        self._mark_match_uid_locked(self._enriched_recent_for_match, match_id, uid)
-                    continue
-
-                if not first_request and spacing > 0.0 and not has_governor:
-                    if cancel_evt.wait(timeout=spacing) or self._stop.is_set():
-                        return
-                    with self._lock:
-                        if gen != self._generation:
-                            return
-                first_request = False
-
-                res = _call_with_supported_kwargs(
-                    self.api.fetch_player_recent_matches,
-                    uid,
-                    stop_event=cancel_evt,
-                    min_spacing_override=spacing,
-                )
-                assert isinstance(res, ApiResult)
-                now_after_mono = time.monotonic()
-                now_after_wall = time.time()
-
-                with self._lock:
-                    if gen != self._generation or self._stop.is_set() or cancel_evt.is_set():
-                        return
-
-                if res.error is not None and res.error.kind == "cancelled":
-                    return
-
-                if res.ok and res.data is not None:
-                    is_neg = res.data.matches_considered == 0
-                    self.cache.put_recent(res.data, games_fingerprint=fp, now_wall=now_after_wall, is_negative=is_neg)
-                    with self._lock:
-                        self._mark_match_uid_locked(self._enriched_recent_for_match, match_id, uid)
-                elif res.error is not None and res.error.kind in ("turnstile_required", "rate_limited"):
-                    cooldown = max(self.pause_cooldown, res.error.retry_after_seconds or 0.0)
-                    with self._lock:
-                        self._paused_until_mono = max(self._paused_until_mono, now_after_mono + cooldown)
-                    paused = True
-                else:
-                    self.cache.put_recent(
-                        PlayerRecentSummary(
-                            uid=uid,
-                            matches_considered=0,
-                            competitive_only=False,
-                            heroes=(),
-                            fetched_at=now_after_wall,
-                        ),
-                        games_fingerprint=fp,
-                        now_wall=now_after_wall,
-                        is_negative=True,
-                    )
-                    with self._lock:
-                        self._mark_match_uid_locked(self._enriched_recent_for_match, match_id, uid)
-
-                snap, _st, loaded, _tgt = self.snapshot_for_game(live)
-                if paused:
-                    self.on_update(snap, "paused", loaded, target)
-                    return
-
-                next_status = "ready" if loaded >= target else "loading"
-                self.on_update(snap, next_status, loaded, target)
-
-            with self._lock:
-                if gen != self._generation or self._stop.is_set() or cancel_evt.is_set():
-                    return
-            snap, _st, loaded, _tgt = self.snapshot_for_game(live)
-            self.on_update(snap, "paused" if paused else "ready", loaded, target)
-
-            if paused or self.on_profile_update is None or not hasattr(self.api, "fetch_player_profile_extras"):
+        def _fetch_one(kind: str, member: LiveMember) -> None:
+            assert member.uid is not None
+            uid = member.uid
+            if self._stop.is_set() or cancel_evt.is_set() or wave_paused.is_set():
                 return
-
-            # Phase 2: All-season peak ranks via cached /player profile lookups (24h disk cache)
-            for member in members:
-                assert member.uid is not None
-                uid = member.uid
-                if _member_has_inline_profile(member):
-                    with self._lock:
-                        self._mark_match_uid_locked(self._enriched_profiles_for_match, match_id, uid)
-                    continue
-
-                if self._stop.is_set() or cancel_evt.is_set():
+            with self._lock:
+                if gen != self._generation:
                     return
-                with self._lock:
-                    if gen != self._generation:
-                        return
-                    now_mono = time.monotonic()
-                    if self._is_paused_locked(now_mono):
-                        return
-                    if uid in self._enriched_profiles_for_match.get(match_id, ()):
-                        continue
+                if self._is_paused_locked(time.monotonic()):
+                    wave_paused.set()
+                    return
 
-                need_comp_wl = (member.wins + member.losses) == 0
-                if self.cache.get_profile(uid, need_comp_wl=need_comp_wl) is not None:
-                    with self._lock:
-                        self._mark_match_uid_locked(self._enriched_profiles_for_match, match_id, uid)
-                    continue
-
-                if not first_request and spacing > 0.0 and not has_governor:
-                    if cancel_evt.wait(timeout=spacing) or self._stop.is_set():
-                        return
-                    with self._lock:
-                        if gen != self._generation:
-                            return
-                first_request = False
-
+            if kind == "profile":
                 pres = _call_with_supported_kwargs(
                     self.api.fetch_player_profile_extras,
                     uid,
@@ -1089,16 +1074,17 @@ class RecentMatchEnricher:
                 assert isinstance(pres, ApiResult)
                 now_after_mono = time.monotonic()
                 now_after_wall = time.time()
-
                 with self._lock:
                     if gen != self._generation or self._stop.is_set() or cancel_evt.is_set():
                         return
-
                 if pres.error is not None and pres.error.kind == "cancelled":
                     return
-
                 if pres.ok and pres.data is not None:
-                    is_neg = pres.data.peak_rank_info is None and pres.data.comp_wins is None
+                    is_neg = (
+                        pres.data.peak_rank_info is None
+                        and pres.data.comp_wins is None
+                        and pres.data.level is None
+                    )
                     self.cache.put_profile(pres.data, now_wall=now_after_wall, is_negative=is_neg)
                     with self._lock:
                         self._mark_match_uid_locked(self._enriched_profiles_for_match, match_id, uid)
@@ -1106,7 +1092,7 @@ class RecentMatchEnricher:
                     cooldown = max(self.pause_cooldown, pres.error.retry_after_seconds or 0.0)
                     with self._lock:
                         self._paused_until_mono = max(self._paused_until_mono, now_after_mono + cooldown)
-                    return
+                    wave_paused.set()
                 else:
                     self.cache.put_profile(
                         PlayerProfileExtras(
@@ -1121,9 +1107,121 @@ class RecentMatchEnricher:
                     )
                     with self._lock:
                         self._mark_match_uid_locked(self._enriched_profiles_for_match, match_id, uid)
+                return
 
-                p_snap = self.snapshot_profiles_for_game(live)
-                self.on_profile_update(p_snap)
+            # kind == "recent"
+            fp = _member_games_fingerprint(member)
+            res = _call_with_supported_kwargs(
+                self.api.fetch_player_recent_matches,
+                uid,
+                stop_event=cancel_evt,
+                min_spacing_override=spacing,
+            )
+            assert isinstance(res, ApiResult)
+            now_after_mono = time.monotonic()
+            now_after_wall = time.time()
+            with self._lock:
+                if gen != self._generation or self._stop.is_set() or cancel_evt.is_set():
+                    return
+            if res.error is not None and res.error.kind == "cancelled":
+                return
+            if res.ok and res.data is not None:
+                is_neg = res.data.matches_considered == 0
+                self.cache.put_recent(res.data, games_fingerprint=fp, now_wall=now_after_wall, is_negative=is_neg)
+                with self._lock:
+                    self._mark_match_uid_locked(self._enriched_recent_for_match, match_id, uid)
+            elif res.error is not None and res.error.kind in ("turnstile_required", "rate_limited"):
+                cooldown = max(self.pause_cooldown, res.error.retry_after_seconds or 0.0)
+                with self._lock:
+                    self._paused_until_mono = max(self._paused_until_mono, now_after_mono + cooldown)
+                wave_paused.set()
+            else:
+                self.cache.put_recent(
+                    PlayerRecentSummary(
+                        uid=uid,
+                        matches_considered=0,
+                        competitive_only=False,
+                        heroes=(),
+                        fetched_at=now_after_wall,
+                    ),
+                    games_fingerprint=fp,
+                    now_wall=now_after_wall,
+                    is_negative=True,
+                )
+                with self._lock:
+                    self._mark_match_uid_locked(self._enriched_recent_for_match, match_id, uid)
+
+        try:
+            start_mono = time.monotonic()
+            for wave_idx, wave_members in enumerate(waves):
+                if self._stop.is_set() or cancel_evt.is_set() or wave_paused.is_set():
+                    break
+                with self._lock:
+                    if gen != self._generation:
+                        return
+                    if self._is_paused_locked(time.monotonic()):
+                        wave_paused.set()
+                        break
+
+                profile_tasks: List[Tuple[str, LiveMember]] = []
+                recent_tasks: List[Tuple[str, LiveMember]] = []
+                for member in wave_members:
+                    assert member.uid is not None
+                    uid = member.uid
+                    # Prioritize /player profiles (Peak Rank + Account Level) first in each wave
+                    if want_profiles:
+                        if _member_has_inline_profile(member):
+                            with self._lock:
+                                self._mark_match_uid_locked(self._enriched_profiles_for_match, match_id, uid)
+                        else:
+                            with self._lock:
+                                prof_done = uid in self._enriched_profiles_for_match.get(match_id, ())
+                            if not prof_done:
+                                need_comp_wl = (member.wins + member.losses) == 0
+                                if self.cache.get_profile(uid, need_comp_wl=need_comp_wl) is not None:
+                                    with self._lock:
+                                        self._mark_match_uid_locked(self._enriched_profiles_for_match, match_id, uid)
+                                else:
+                                    profile_tasks.append(("profile", member))
+
+                    fp = _member_games_fingerprint(member)
+                    with self._lock:
+                        rec_done = uid in self._enriched_recent_for_match.get(match_id, ())
+                    if not rec_done:
+                        if self.cache.get_recent(uid, games_fingerprint=fp) is not None:
+                            with self._lock:
+                                self._mark_match_uid_locked(self._enriched_recent_for_match, match_id, uid)
+                        else:
+                            recent_tasks.append(("recent", member))
+
+                tasks = profile_tasks + recent_tasks
+
+                if tasks:
+                    workers = min(self.max_workers, len(tasks))
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="RivalsEnrich") as pool:
+                        futures = [pool.submit(_fetch_one, kind, m) for kind, m in tasks]
+                        for fut in as_completed(futures):
+                            try:
+                                fut.result()
+                            except Exception:
+                                pass
+
+                if wave_paused.is_set():
+                    break
+
+                # If Wave 1 took >1.8s on a slow link and Wave 2 remains, show Wave 1 right away;
+                # otherwise wait ~1s more so ALL 12 players' peak ranks & recent stats pop in together!
+                if wave_idx == 0 and len(waves) > 1 and (time.monotonic() - start_mono) >= 1.8:
+                    with self._lock:
+                        if gen != self._generation or self._stop.is_set() or cancel_evt.is_set():
+                            return
+                    self._emit_snapshots(live, "loading", target)
+
+            with self._lock:
+                if gen != self._generation or self._stop.is_set() or cancel_evt.is_set():
+                    return
+            final_status = "paused" if wave_paused.is_set() else "ready"
+            self._emit_snapshots(live, final_status, target)
         finally:
             self.cache.flush()
 
@@ -1157,6 +1255,7 @@ class LivePollerWorker:
             api=engine.api,
             on_update=self._on_recent_update,
             on_profile_update=self._on_profile_update,
+            on_batch_update=self._on_batch_update,
             cache=shared_cache,
         )
         self.engine.on_state = self._on_engine_state
@@ -1214,6 +1313,45 @@ class LivePollerWorker:
         else:
             self.enricher.cancel()
             self._outer_on_state(state)
+
+    def _on_batch_update(
+        self,
+        recent_map: Dict[str, PlayerRecentSummary],
+        profiles_map: Dict[str, PlayerProfileExtras],
+        status: str,
+        loaded: int,
+        target: int,
+    ) -> None:
+        with self._state_lock:
+            base = self._last_base_state
+            self._last_recent_map = dict(recent_map)
+            self._last_profiles_map = dict(profiles_map)
+            self._last_recent_status = status
+            self._last_recent_loaded = loaded
+            self._last_recent_target = target
+        if base is None or base.live_game is None or base.live_is_stale or base.phase != "in_game":
+            return
+        enriched = replace(
+            base,
+            recent_by_uid=dict(recent_map),
+            profiles_by_uid=dict(profiles_map),
+            recent_status=status,
+            recent_loaded_count=loaded,
+            recent_target_count=target,
+        )
+        if status == "paused" and enriched.banner_kind is None:
+            cd_err = self.engine._shared_cooldown_error()
+            if cd_err is not None and cd_err.kind == "turnstile_required":
+                with self._lock:
+                    seq, detail = self.engine.note_external_turnstile(cd_err)
+                enriched = replace(
+                    enriched,
+                    banner_kind="turnstile",
+                    banner_message=cd_err.message,
+                    banner_detail=detail,
+                    turnstile_seq=seq,
+                )
+        self._outer_on_state(enriched)
 
     def _on_recent_update(
         self,
@@ -1282,6 +1420,19 @@ class LivePollerWorker:
     def set_mode(self, auto_detect: bool, manual_uid: Optional[str] = None) -> None:
         with self._lock:
             self.engine.set_mode(auto_detect, manual_uid)
+        self._wake.set()
+
+    def resume_after_verification(self) -> None:
+        """Clear cooldowns/pauses and immediately wake the poller after Cloudflare verification."""
+        clear_fn = getattr(self.engine.api, "clear_cooldown", None)
+        if callable(clear_fn):
+            try:
+                clear_fn()
+            except Exception:
+                pass
+        self.enricher.clear_pause()
+        with self._lock:
+            self.engine.force_refresh()
         self._wake.set()
 
     def _sleep_with_local_watch(self, sleep_s: float) -> None:

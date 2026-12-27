@@ -28,13 +28,26 @@ from .bans import (
     analyze_bans,
 )
 from .config import AppConfig, ConfigManager
-from .constants import APP_VERSION, ASSETS_DIR, COLORS, SITE_BASE_URL, RankInfo, proficiency_color
+from .constants import (
+    API_BASE_URL,
+    APP_VERSION,
+    ASSETS_DIR,
+    COLORS,
+    SITE_BASE_URL,
+    RankInfo,
+    canonical_ban_hero_id,
+    get_hero,
+    proficiency_color,
+)
 from .detector import LocalGameDetector
-from .models import LiveMember, LiveTeam, PlayerProfileExtras
+from .models import LiveMember, LiveTeam, PlayerProfileExtras, PlayerSummary
 from .poller import AppState, LivePollerWorker, MatchPollerEngine
-from .sample_data import build_sample_state
+from .sample_data import build_sample_current_picks, build_sample_state, build_sample_teammate_hovers
+from .scoreboard import CurrentHeroPick, ScoreboardScanResult, ScoreboardScannerWorker
 from .settings_view import SettingsView
 from .updater import UpdateInfo, check_for_update_async
+from .verification_view import API_VERIFY_URL, SITE_VERIFY_URL, VerificationView
+from .webview2 import WebView2Transport
 from .ui_helpers import (
     CustomScrollbar,
     apply_window_icon,
@@ -127,6 +140,22 @@ def _resolve_comp_record(
     return (0, 0, None)
 
 
+def _resolve_player_level(
+    member: LiveMember,
+    extras: Optional[PlayerProfileExtras],
+    state_player: Optional[PlayerSummary],
+    is_self: bool,
+) -> Optional[int]:
+    """Return account level from profile extras, live member payload, or active self summary."""
+    if extras is not None and extras.level is not None and extras.level > 0:
+        return extras.level
+    if member.level is not None and member.level > 0:
+        return member.level
+    if is_self and state_player is not None and state_player.level is not None and state_player.level > 0:
+        return state_player.level
+    return None
+
+
 class RivalsLiveApp:
     """Main desktop application window."""
 
@@ -154,6 +183,13 @@ class RivalsLiveApp:
         )
         self._settings_view: Optional[SettingsView] = None
         self._last_settings_tab: str = "text"
+        self._verification_view: Optional[VerificationView] = None
+        self._wv_transport = WebView2Transport()
+        self._wv_drain_after_id: Optional[str] = None
+        self._shown_turnstile_seq: int = 0
+        self._dismissed_turnstile_seq: int = 0
+        self._last_verified_origin: str = ""
+        self._last_verified_mono: float = 0.0
         self._cog_icons = {
             "normal": render_cog_icon(16, "#9CA3AF"),
             "hover": render_cog_icon(16, "#F3F4F6"),
@@ -170,6 +206,7 @@ class RivalsLiveApp:
         self._inflight_icon_keys: Set[Tuple[str, int, int]] = set()
         self._icon_queue: queue.Queue[Tuple[str, int, int, Optional[Image.Image]]] = queue.Queue()
         self._state_queue: queue.Queue[AppState] = queue.Queue()
+        self._scan_queue: queue.Queue[ScoreboardScanResult] = queue.Queue()
         self._update_queue: queue.Queue[UpdateInfo] = queue.Queue()
         self._available_update: Optional[UpdateInfo] = None
         self._update_dismissed: bool = False
@@ -181,6 +218,18 @@ class RivalsLiveApp:
         self._last_canvas_width: int = 0
         self._resize_after_id: Optional[str] = None
         self._last_geometry_save: float = 0.0
+
+        # Current-match hero picks (continuous passive Tab-scoreboard + Pick/Ban hover auto-detect)
+        self._current_picks: Dict[str, CurrentHeroPick] = {}
+        self._real_current_picks: Dict[str, CurrentHeroPick] = {}
+        self._teammate_hovers: Dict[str, CurrentHeroPick] = {}
+        self._real_teammate_hovers: Dict[str, CurrentHeroPick] = {}
+        self._picks_match_key: Optional[Tuple[str, Optional[int]]] = None
+        self._last_scan_time: float = 0.0
+        self._last_scan_note: str = ""
+        self._last_scan_detected: int = 0
+        self._last_hover_scan_time: float = 0.0
+        self._manual_scan_pending: bool = False
 
         # Smooth coalesced scrolling state
         self._scroll_total_h: int = 0
@@ -209,15 +258,23 @@ class RivalsLiveApp:
         self.root.after(25, self._refresh_win32_icon)
 
         detector = LocalGameDetector()
-        api = RivalsDataClient(governor=self._governor, cache=self._api_cache)
+        self._api = RivalsDataClient(
+            governor=self._governor,
+            cache=self._api_cache,
+            browser_transport=self._wv_transport,
+        )
         engine = MatchPollerEngine(
             detector=detector,
-            api=api,
+            api=self._api,
             on_state=self._enqueue_state,
             auto_detect=self.config.auto_detect,
             manual_uid=self.config.manual_uid,
         )
         self.worker = LivePollerWorker(engine, cache=self._api_cache)
+        self._scanner = ScoreboardScannerWorker(
+            on_result=self._scan_queue.put,
+            enabled=self.config.auto_scan_scoreboard,
+        )
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.bind("<Configure>", self._on_configure)
@@ -225,7 +282,8 @@ class RivalsLiveApp:
         self.root.bind("<Escape>", self._on_escape)
 
         self.worker.start()
-        self.root.after(120, self._drain_queues)
+        self._scanner.start()
+        self.root.after(40, self._drain_queues)
         self.root.after(1500, self._start_update_check)
 
     def _refresh_win32_icon(self) -> None:
@@ -476,20 +534,20 @@ class RivalsLiveApp:
 
         self.banner_action_btn = tk.Button(
             self.banner_frame,
-            text="Open rivalsdata.com",
-            command=lambda: webbrowser.open(SITE_BASE_URL),
+            text="Verify in App",
+            command=self._open_verification_from_banner,
             relief="flat",
             bd=0,
-            padx=10,
+            padx=11,
             pady=3,
             font=self._fonts["small_b"],
             cursor="hand2",
         )
         set_button_colors(
             self.banner_action_btn,
-            bg=COLORS["surface_alt"],
-            fg=COLORS["text_primary"],
-            hover_bg="#2B3447",
+            bg="#5C3D12",
+            fg="#FDE68A",
+            hover_bg="#7A5218",
             hover_fg="#FFFFFF",
         )
 
@@ -628,6 +686,9 @@ class RivalsLiveApp:
                 self._settings_view._select_tab(tab)
             return
         self._clear_tooltip()
+        if self._verification_view is not None and self._verification_view.is_showing:
+            self._verification_view.hide_panel()
+            self._verification_view.pack_forget()
         self.body_outer.pack_forget()
         self._settings_view = SettingsView(
             parent=self.root,
@@ -656,11 +717,192 @@ class RivalsLiveApp:
     def _on_escape(self, _event: tk.Event) -> None:  # type: ignore[type-arg]
         if self._settings_view is not None:
             self._settings_view.cancel_and_close()
+        elif self._verification_view is not None and self._verification_view.is_showing:
+            self._hide_verification_view(user_dismissed=True)
+
+    # ------------------------------------------------------------------
+    # In-App Embedded Cloudflare Verification (Edge WebView2)
+    # ------------------------------------------------------------------
+
+    def _active_uid_for_verification(self, state: Optional[AppState]) -> Optional[str]:
+        if state is not None and state.uid and state.uid.isdigit():
+            return state.uid
+        if self._real_last_state is not None and self._real_last_state.uid and self._real_last_state.uid.isdigit():
+            return self._real_last_state.uid
+        if self.config.manual_uid and self.config.manual_uid.isdigit():
+            return self.config.manual_uid
+        return None
+
+    def _site_verify_url(self, state: Optional[AppState]) -> str:
+        uid = self._active_uid_for_verification(state)
+        if uid:
+            return f"{SITE_BASE_URL}/player/{uid}"
+        return SITE_VERIFY_URL
+
+    def _target_url_for_state(self, state: Optional[AppState]) -> str:
+        # Target api.rivalsdata.com/player for Cloudflare WAF challenges so the user gets the
+        # direct API Cloudflare verification box (NOT the website!). Only open rivalsdata.com/player/<uid>
+        # when the API explicitly returns a JSON Turnstile challenge ("Turnstile required").
+        if state is not None and state.banner_detail == "turnstile":
+            return self._site_verify_url(state)
+        return API_VERIFY_URL
+
+    def _ensure_verification_view(self) -> VerificationView:
+        if self._verification_view is None:
+            self._verification_view = VerificationView(
+                parent=self.root,
+                fonts=self._fonts,
+                transport=self._wv_transport,
+                on_verified=self._on_verification_complete,
+                on_hide=lambda: self._hide_verification_view(user_dismissed=True),
+                on_manual_resume=self._on_verification_manual_resume,
+                on_challenge_needed=self._on_challenge_needed,
+            )
+        return self._verification_view
+
+    def _start_silent_verification(self, state: Optional[AppState]) -> None:
+        """Start hidden WebView2 handshake first; only show the panel if Cloudflare asks for a click."""
+        view = self._ensure_verification_view()
+        if not view.winfo_manager():
+            # Give offscreen host a full viewport so Chromium lays out any Turnstile widget cleanly
+            view.place(x=-4000, y=-4000, width=900, height=700)
+        self.root.update_idletasks()
+        resolved_uid = self._active_uid_for_verification(state)
+        view.start_silent_handshake(url=self._target_url_for_state(state), uid=resolved_uid)
+
+    def _on_challenge_needed(self, _reason: str) -> None:
+        """Called when Edge WebView2 actually receives a live Cloudflare challenge or 403."""
+        if self._sample_mode or self._settings_view is not None:
+            return
+        real_state = self._real_last_state or self._last_state
+        if (
+            real_state is not None
+            and real_state.turnstile_seq > 0
+            and real_state.turnstile_seq == self._dismissed_turnstile_seq
+        ):
+            return
+        self._reveal_verification_view()
+
+    def _reveal_verification_view(self) -> None:
+        self._clear_tooltip()
+        if self.banner_frame.winfo_manager():
+            self.banner_frame.pack_forget()
+        view = self._ensure_verification_view()
+        if view.winfo_manager() == "place":
+            view.place_forget()
+        if self.body_outer.winfo_manager():
+            self.body_outer.pack_forget()
+        if not view.winfo_manager():
+            view.pack(fill="both", expand=True)
+        self.root.update_idletasks()
+        view.reveal_existing_session()
+
+    def _show_verification_view(
+        self,
+        url: Optional[str] = None,
+        force_navigate: bool = True,
+        uid: Optional[str] = None,
+        reset_cookies: bool = False,
+    ) -> None:
+        self._clear_tooltip()
+        if self.banner_frame.winfo_manager():
+            self.banner_frame.pack_forget()
+        view = self._ensure_verification_view()
+        if view.winfo_manager() == "place":
+            view.place_forget()
+        if self.body_outer.winfo_manager():
+            self.body_outer.pack_forget()
+        if not view.winfo_manager():
+            view.pack(fill="both", expand=True)
+        self.root.update_idletasks()
+        resolved_uid = uid or self._active_uid_for_verification(self._real_last_state or self._last_state)
+        view.show_for_url(
+            url=url or API_VERIFY_URL,
+            force_navigate=force_navigate,
+            uid=resolved_uid,
+            reset_cookies=reset_cookies,
+        )
+
+    def _hide_verification_view(self, user_dismissed: bool = False) -> None:
+        if user_dismissed:
+            real_state = self._real_last_state or self._last_state
+            if real_state is not None and real_state.turnstile_seq > 0:
+                self._dismissed_turnstile_seq = real_state.turnstile_seq
+        if self._verification_view is not None:
+            self._verification_view.hide_panel()
+            mgr = self._verification_view.winfo_manager()
+            if mgr == "pack":
+                self._verification_view.pack_forget()
+            elif mgr == "place":
+                self._verification_view.place_forget()
+        if self._settings_view is None and not self.body_outer.winfo_manager():
+            self.body_outer.pack(fill="both", expand=True)
+            self.root.update_idletasks()
+            self._redraw_canvas(preserve_scroll=True)
+            try:
+                self.canvas.focus_set()
+            except tk.TclError:
+                pass
+        if user_dismissed and self._last_state is not None:
+            self._update_banner(self._last_state)
+
+    def _open_verification_from_banner(self) -> None:
+        if self._settings_view is not None:
+            self._settings_view.save_and_close()
+        if self._sample_mode:
+            self._sample_mode = False
+            self._style_header_buttons()
+            restore = self._real_last_state or AppState(auto_detect=self.config.auto_detect)
+            self._last_state = restore
+        self._dismissed_turnstile_seq = 0
+        state = self._real_last_state or self._last_state
+        if state is not None and state.turnstile_seq > 0:
+            self._shown_turnstile_seq = state.turnstile_seq
+        self._show_verification_view(
+            url=self._target_url_for_state(state),
+            force_navigate=True,
+            uid=self._active_uid_for_verification(state),
+        )
+
+    def _on_verification_complete(self, origin: str) -> None:
+        self._last_verified_origin = origin.rstrip("/").lower()
+        self._last_verified_mono = time.monotonic()
+        self._dismissed_turnstile_seq = 0
+        self._hide_verification_view(user_dismissed=False)
+        if self._verification_view is not None:
+            self._verification_view.schedule_park_on_bridge(origin)
+        anchor_widget = self.update_frame if self.update_frame.winfo_manager() else self.header_divider
+        self.banner_action_btn.pack_forget()
+        self.banner_frame.configure(bg=COLORS["ally_bg"])
+        self.banner_lbl.configure(
+            bg=COLORS["ally_bg"],
+            fg=COLORS["green"],
+            text="Cloudflare verified — refreshing rivalsdata.com...",
+        )
+        if not self.banner_frame.winfo_manager():
+            self.banner_frame.pack(fill="x", after=anchor_widget)
+        self.worker.resume_after_verification()
+
+    def _on_verification_manual_resume(self) -> None:
+        if self._wv_transport.is_ready():
+            self._on_verification_complete(self._wv_transport.origin)
+            return
+        # Allow a direct probe if the user finished an in-place site check on rivalsdata.com
+        if self._verification_view is not None and self._verification_view.host.is_initialized:
+            cur = (self._verification_view.host.current_url or "").lower()
+            if cur.startswith(API_BASE_URL.lower()):
+                self._wv_transport.set_ready(True, origin=API_BASE_URL)
+                self._on_verification_complete(API_BASE_URL)
+            elif cur.startswith(SITE_BASE_URL.lower()):
+                self._wv_transport.set_ready(True, origin=SITE_BASE_URL)
+                self._on_verification_complete(SITE_BASE_URL)
 
     def _apply_runtime_settings(self, updated: AppConfig, redraw_lobby: bool = True) -> None:
         self.config.text_scale = updated.text_scale
+        self.config.auto_scan_scoreboard = updated.auto_scan_scoreboard
         self.config.ban_weights = updated.ban_weights
         self.config.counter_matchups = updated.counter_matchups
+        self._scanner.set_enabled(self.config.auto_scan_scoreboard)
         self._apply_text_scale()
         self._rendered_sig = None
         if redraw_lobby and self._settings_view is None:
@@ -708,11 +950,17 @@ class RivalsLiveApp:
         if self._settings_view is not None:
             self._settings_view.save_and_close()
         self._sample_mode = not self._sample_mode
+        if self._sample_mode and self._verification_view is not None and self._verification_view.is_showing:
+            self._hide_verification_view(user_dismissed=False)
         self._style_header_buttons()
         self._rendered_sig = None
         if self._sample_mode:
+            self._current_picks = build_sample_current_picks()
+            self._teammate_hovers = build_sample_teammate_hovers()
             self._apply_state(build_sample_state(), reset_scroll=True)
         else:
+            self._current_picks = dict(self._real_current_picks)
+            self._teammate_hovers = dict(self._real_teammate_hovers)
             restore = self._real_last_state or AppState(auto_detect=self.config.auto_detect)
             self._apply_state(restore, reset_scroll=True)
 
@@ -743,6 +991,22 @@ class RivalsLiveApp:
             self._real_last_state = latest_state
             if not self._sample_mode:
                 self._apply_state(latest_state)
+            else:
+                # Keep passive scanner updated with the real active match even while peeking at Sample UI
+                self._scanner.update_live_context(
+                    latest_state.live_game,
+                    active_match=(
+                        latest_state.live_game is not None
+                        and (not latest_state.live_is_stale or latest_state.phase == "in_game")
+                    ),
+                )
+
+        while True:
+            try:
+                scan_res = self._scan_queue.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_scan_result(scan_res)
 
         while True:
             try:
@@ -777,7 +1041,7 @@ class RivalsLiveApp:
                 except tk.TclError:
                     pass
 
-        self.root.after(120, self._drain_queues)
+        self.root.after(40, self._drain_queues)
 
     def _apply_state(self, state: AppState, reset_scroll: bool = False) -> None:
         prev_live_key = (
@@ -791,6 +1055,24 @@ class RivalsLiveApp:
             else None
         )
         self._last_state = state
+
+        if not self._sample_mode:
+            self._real_last_state = state
+            if new_live_key != self._picks_match_key:
+                self._picks_match_key = new_live_key
+                self._real_current_picks.clear()
+                self._current_picks.clear()
+                self._real_teammate_hovers.clear()
+                self._teammate_hovers.clear()
+                self._last_scan_time = 0.0
+                self._last_hover_scan_time = 0.0
+                self._last_scan_note = ""
+                self._last_scan_detected = 0
+                self._manual_scan_pending = False
+            self._scanner.update_live_context(
+                state.live_game,
+                active_match=(state.live_game is not None and (not state.live_is_stale or state.phase == "in_game")),
+            )
 
         # Update header identity
         if state.player is not None:
@@ -832,17 +1114,20 @@ class RivalsLiveApp:
                 tuple(sorted((u, s.matches_considered, s.streak_label) for u, s in state.recent_by_uid.items())),
                 tuple(
                     sorted(
-                        (u, p.peak_rank_info.display_name if p.peak_rank_info else None, p.peak_season_label)
+                        (u, p.peak_rank_info.display_name if p.peak_rank_info else None, p.peak_season_label, p.level)
                         for u, p in state.profiles_by_uid.items()
                     )
                 ),
+                self._picks_signature(),
                 self.config.settings_signature(),
             )
         else:
             sig = ("empty", state.phase, state.uid, state.status_message, round(self.config.text_scale, 3))
 
         if sig != self._rendered_sig:
-            if self._settings_view is not None:
+            if self._settings_view is not None or (
+                self._verification_view is not None and self._verification_view.is_showing
+            ):
                 self._rendered_sig = None
             else:
                 self._rendered_sig = sig
@@ -876,12 +1161,60 @@ class RivalsLiveApp:
             self.update_frame.pack_forget()
 
     def _update_banner(self, state: AppState) -> None:
-        anchor_widget = self.update_frame if self.update_frame.winfo_ismapped() else self.header_divider
+        anchor_widget = self.update_frame if self.update_frame.winfo_manager() else self.header_divider
+        verifying_now = self._verification_view is not None and self._verification_view.is_showing
         if state.banner_kind == "turnstile" and state.banner_message:
-            self.banner_frame.configure(bg=COLORS["amber_bg"])
-            self.banner_lbl.configure(bg=COLORS["amber_bg"], fg=COLORS["amber_fg"], text=state.banner_message)
+            auto_handling = (
+                not self._sample_mode
+                and self._settings_view is None
+                and state.turnstile_seq > 0
+                and state.turnstile_seq != self._dismissed_turnstile_seq
+                and state.turnstile_seq != self._shown_turnstile_seq
+            )
+            if auto_handling:
+                self._shown_turnstile_seq = state.turnstile_seq
+                # First try silent browser handshake on api.rivalsdata.com/player (or rivalsdata.com/player/<uid>
+                # for JSON Turnstile). If api.rivalsdata.com just verified <15s ago and still got 403, clear
+                # stale cookies and visibly show the fresh API verification box!
+                just_failed_browser = (
+                    self._last_verified_origin != ""
+                    and (time.monotonic() - self._last_verified_mono) < 15.0
+                )
+                if just_failed_browser:
+                    self._show_verification_view(
+                        url=self._target_url_for_state(state),
+                        force_navigate=True,
+                        uid=self._active_uid_for_verification(state),
+                        reset_cookies=(state.banner_detail != "turnstile"),
+                    )
+                    return
+                self._start_silent_verification(state)
+                self.banner_frame.configure(bg=COLORS["counter_bg"])
+                self.banner_lbl.configure(
+                    bg=COLORS["counter_bg"],
+                    fg=COLORS["counter_accent"],
+                    text="Connecting via embedded browser session on api.rivalsdata.com...",
+                )
+                self.banner_action_btn.pack(side="right", padx=(8, 0))
+                if not self.banner_frame.winfo_manager():
+                    self.banner_frame.pack(fill="x", after=anchor_widget)
+                return
+            if verifying_now:
+                if self.banner_frame.winfo_manager():
+                    self.banner_frame.pack_forget()
+                return
+            if self._verification_view is not None and self._verification_view._silent_mode:
+                self.banner_frame.configure(bg=COLORS["counter_bg"])
+                self.banner_lbl.configure(
+                    bg=COLORS["counter_bg"],
+                    fg=COLORS["counter_accent"],
+                    text="Connecting via embedded browser session on rivalsdata.com...",
+                )
+            else:
+                self.banner_frame.configure(bg=COLORS["amber_bg"])
+                self.banner_lbl.configure(bg=COLORS["amber_bg"], fg=COLORS["amber_fg"], text=state.banner_message)
             self.banner_action_btn.pack(side="right", padx=(8, 0))
-            if not self.banner_frame.winfo_ismapped():
+            if not self.banner_frame.winfo_manager():
                 self.banner_frame.pack(fill="x", after=anchor_widget)
         elif state.banner_kind in ("warning", "error") and state.banner_message:
             bg = COLORS["error_bg"] if state.banner_kind == "error" else COLORS["amber_bg"]
@@ -889,12 +1222,18 @@ class RivalsLiveApp:
             self.banner_frame.configure(bg=bg)
             self.banner_lbl.configure(bg=bg, fg=fg, text=state.banner_message)
             self.banner_action_btn.pack_forget()
-            if not self.banner_frame.winfo_ismapped():
+            if not self.banner_frame.winfo_manager():
                 self.banner_frame.pack(fill="x", after=anchor_widget)
         else:
             self.banner_action_btn.pack_forget()
-            if self.banner_frame.winfo_ismapped():
+            if self.banner_frame.winfo_manager():
                 self.banner_frame.pack_forget()
+            if (
+                self._verification_view is not None
+                and self._verification_view.is_showing
+                and self._wv_transport.is_ready()
+            ):
+                self._hide_verification_view(user_dismissed=False)
 
     # ------------------------------------------------------------------
     # Single-HWND Canvas Rendering (Zero Child HWNDs = Zero Scroll Tearing)
@@ -975,6 +1314,20 @@ class RivalsLiveApp:
         )
         return y + box_h
 
+    def _teammate_hovers_by_hero(self, state: AppState) -> Dict[int, List[str]]:
+        """Map canonical hero_id -> list of hovering teammate display names for ban analysis."""
+        if not self._teammate_hovers or state.live_game is None or not state.live_game.teams:
+            return {}
+        ally_names_by_key = {m.entry_key: m.name for m in state.live_game.teams[0].members}
+        by_hero: Dict[int, List[str]] = {}
+        for ek, hpick in self._teammate_hovers.items():
+            cid = canonical_ban_hero_id(hpick.hero_id)
+            name = ally_names_by_key.get(ek, "Teammate")
+            bucket = by_hero.setdefault(cid, [])
+            if name not in bucket:
+                bucket.append(name)
+        return by_hero
+
     def _draw_live_game(self, state: AppState, x0: int, y: int, w: int) -> int:
         assert state.live_game is not None
         live = state.live_game
@@ -987,6 +1340,7 @@ class RivalsLiveApp:
             max_counter_bans=4,
             ban_weights=self.config.ban_weights,
             counter_matchups=self.config.effective_counter_matchups(),
+            teammate_hovers=self._teammate_hovers_by_hero(state),
         )
 
         # Optional stale/previous match pill
@@ -1014,8 +1368,11 @@ class RivalsLiveApp:
         y += 8
 
         # ------------------------------------------------------------------
-        # DEFAULT VIEW MAIN: 2) Your Team vs Enemy Team Roster Tables
+        # DEFAULT VIEW MAIN: 2) Live Current Picks Bar + Team Roster Tables
         # ------------------------------------------------------------------
+        y = self._draw_current_picks_bar(state, x0, y, w)
+        y += 6
+
         for idx, team in enumerate(live.teams):
             y = self._draw_team_table(state, team, current_uid=live.uid, is_first=(idx == 0), x0=x0, y=y, w=w)
             y += 8
@@ -1063,7 +1420,17 @@ class RivalsLiveApp:
             x0 + 12, r1_top + int(row1_h * 0.34), text="TOP 4 BANS",
             fill=COLORS["text_primary"], font=self._fonts["body_b"], anchor="w",
         )
-        if analysis.head_to_heads:
+        if analysis.avoided_hover_heroes:
+            n_hv = len(analysis.avoided_hover_heroes)
+            sub = f"{n_hv} hover avoided" if n_hv == 1 else f"{n_hv} hovers avoided"
+            if analysis.head_to_heads:
+                sub += f" · {len(analysis.head_to_heads)} H2H"
+            sub_fg = COLORS["green"]
+        elif any(r.hover_warning for r in analysis.primary_bans + analysis.backup_bans):
+            n_warn = sum(1 for r in (analysis.primary_bans + analysis.backup_bans) if r.hover_warning)
+            sub = f"{n_warn} hover warning" if n_warn == 1 else f"{n_warn} hover warnings"
+            sub_fg = COLORS["amber_fg"]
+        elif analysis.head_to_heads:
             avoided = sum(1 for h in analysis.head_to_heads if h.verdict == "avoid")
             sub = f"{len(analysis.head_to_heads)} H2H ({avoided} avoided)" if avoided else f"{len(analysis.head_to_heads)} H2H adjusted"
             sub_fg = COLORS["amber_fg"]
@@ -1150,9 +1517,10 @@ class RivalsLiveApp:
                     t_bg, t_border, score_fg, rank_fg = COLORS["surface_alt"], COLORS["border"], COLORS["text_primary"], COLORS["text_tertiary"]
 
                 tag = f"ban_tile_{idx}"
+                eff_border = COLORS["amber_fg"] if rec.hover_warning else t_border
                 rect_id = self.canvas.create_rectangle(
                     tx0, ty0, tx0 + tile_w, ty0 + tile_h,
-                    fill=t_bg, outline=t_border, width=1, tags=(tag,),
+                    fill=t_bg, outline=eff_border, width=1, tags=(tag,),
                 )
                 rank_lbl = f"#{rec.final_rank}"
                 self.canvas.create_text(
@@ -1160,7 +1528,10 @@ class RivalsLiveApp:
                     text=rank_lbl, fill=rank_fg, font=self._fonts["tiny_b"], anchor="w", tags=(tag,),
                 )
                 icon_x = tx0 + max(25, 11 + self._fonts["tiny_b"].measure(rank_lbl))
-                self._draw_canvas_icon(icon_x, ty0 + (tile_h - 28) // 2, rec.icon_url, 28, 28, tags=(tag,))
+                icon_y = ty0 + (tile_h - 28) // 2
+                self._draw_canvas_icon(icon_x, icon_y, rec.icon_url, 28, 28, tags=(tag,))
+                if rec.hover_warning:
+                    self._draw_warning_badge(icon_x + 26, icon_y + 4, size=14, tags=(tag, f"hover_warn_{idx}"))
 
                 score_val = round(rec.adjusted_score)
                 self.canvas.create_text(
@@ -1169,6 +1540,9 @@ class RivalsLiveApp:
                 )
 
                 tip_txt = f"#{rec.final_rank} {rec.hero_name} · {rec.primary_enemy.member.name} · Score {score_val}"
+                if rec.hover_warning:
+                    hoverers = ", ".join(rec.hovered_by_allies) or "Teammate"
+                    tip_txt += f" · ⚠ Teammate hovering: {hoverers}"
                 if rec.teamup_synergies:
                     top_tu = rec.teamup_synergies[0]
                     tip_txt += f" · Team-Up +{round(rec.teamup_bonus)} ({top_tu.ability_name})"
@@ -1186,7 +1560,7 @@ class RivalsLiveApp:
                 self.canvas.tag_bind(
                     tag,
                     "<Leave>",
-                    lambda _e, r=rect_id, orig=t_border: (
+                    lambda _e, r=rect_id, orig=eff_border: (
                         self.canvas.itemconfigure(r, outline=orig),
                         self.canvas.configure(cursor=""),
                         self._clear_tooltip(),
@@ -1217,9 +1591,10 @@ class RivalsLiveApp:
             for c_idx, cban in enumerate(counters):
                 tx0 = c_start_x + c_idx * (tile_w + gap)
                 ctag = f"counter_tile_{c_idx}"
+                c_eff_border = COLORS["amber_fg"] if cban.hover_warning else COLORS["counter_border"]
                 c_rect = self.canvas.create_rectangle(
                     tx0, cty0, tx0 + tile_w, cty0 + c_tile_h,
-                    fill=COLORS["counter_bg"], outline=COLORS["counter_border"], width=1, tags=(ctag,),
+                    fill=COLORS["counter_bg"], outline=c_eff_border, width=1, tags=(ctag,),
                 )
                 c_lbl = f"C{c_idx + 1}"
                 self.canvas.create_text(
@@ -1227,7 +1602,10 @@ class RivalsLiveApp:
                     text=c_lbl, fill=COLORS["counter_accent"], font=self._fonts["tiny_b"], anchor="w", tags=(ctag,),
                 )
                 c_icon_x = tx0 + max(25, 11 + self._fonts["tiny_b"].measure(c_lbl))
-                self._draw_canvas_icon(c_icon_x, cty0 + (c_tile_h - 26) // 2, cban.icon_url, 26, 26, tags=(ctag,))
+                c_icon_y = cty0 + (c_tile_h - 26) // 2
+                self._draw_canvas_icon(c_icon_x, c_icon_y, cban.icon_url, 26, 26, tags=(ctag,))
+                if cban.hover_warning:
+                    self._draw_warning_badge(c_icon_x + 24, c_icon_y + 4, size=13, tags=(ctag, f"counter_hover_warn_{c_idx}"))
                 c_score = round(cban.score)
                 self.canvas.create_text(
                     tx0 + tile_w - 8, cty0 + c_tile_h // 2,
@@ -1235,6 +1613,9 @@ class RivalsLiveApp:
                 )
 
                 ctip = f"Counter Pick: {cban.hero_name} ({c_score}) · {cban.reason}"
+                if cban.hover_warning:
+                    c_hoverers = ", ".join(cban.hovered_by_allies) or "Teammate"
+                    ctip += f" · ⚠ Teammate hovering: {c_hoverers}"
                 self.canvas.tag_bind(ctag, "<Button-1>", lambda _e: self._scroll_to_y(self._counters_y))
                 self.canvas.tag_bind(
                     ctag,
@@ -1248,8 +1629,8 @@ class RivalsLiveApp:
                 self.canvas.tag_bind(
                     ctag,
                     "<Leave>",
-                    lambda _e, r=c_rect: (
-                        self.canvas.itemconfigure(r, outline=COLORS["counter_border"]),
+                    lambda _e, r=c_rect, orig=c_eff_border: (
+                        self.canvas.itemconfigure(r, outline=orig),
                         self.canvas.configure(cursor=""),
                         self._clear_tooltip(),
                     ),
@@ -1282,6 +1663,293 @@ class RivalsLiveApp:
 
         return y + bar_h
 
+    # ------------------------------------------------------------------
+    # Live Current-Match Hero Picks (Tab Auto-Scan + 1-Click Override)
+    # ------------------------------------------------------------------
+
+    def _picks_signature(self) -> Tuple[object, ...]:
+        picks_items = tuple(
+            sorted(
+                (ek, pk.hero_id, pk.source, pk.is_lord)
+                for ek, pk in self._current_picks.items()
+            )
+        )
+        hover_items = tuple(
+            sorted(
+                (ek, pk.hero_id, pk.is_lord)
+                for ek, pk in self._teammate_hovers.items()
+            )
+        )
+        return (
+            picks_items,
+            hover_items,
+            self.config.auto_scan_scoreboard,
+            self._last_scan_note,
+            int(self._last_scan_time) if self._last_scan_time else 0,
+            int(self._last_hover_scan_time) if self._last_hover_scan_time else 0,
+        )
+
+    def _counter_names_for_hero(self, target_hero_id: int) -> List[str]:
+        matchups = self.config.effective_counter_matchups()
+        found: List[Tuple[float, str]] = []
+        for counter_id, targets in matchups.items():
+            entry = targets.get(target_hero_id)
+            if entry is None:
+                continue
+            hm = get_hero(counter_id)
+            if hm is not None:
+                found.append((float(entry[1]), hm.name))
+        found.sort(key=lambda item: (-item[0], item[1].lower()))
+        return [name for _wt, name in found[:4]]
+
+    def _handle_scan_result(self, result: ScoreboardScanResult) -> None:
+        if result.match_key != self._picks_match_key:
+            return
+        was_manual = self._manual_scan_pending
+        self._manual_scan_pending = False
+
+        if not result.scoreboard_visible:
+            if was_manual:
+                self._last_scan_note = "No Tab scoreboard or Pick/Ban screen seen"
+                self._rendered_sig = None
+                if not self._sample_mode and self._settings_view is None:
+                    self._redraw_canvas(preserve_scroll=True)
+            return
+
+        if result.mode == "pick_ban":
+            prev_sig = {ek: (pk.hero_id, pk.is_lord) for ek, pk in self._real_teammate_hovers.items()}
+            next_sig = {ek: (pk.hero_id, pk.is_lord) for ek, pk in result.teammate_hovers.items()}
+            changed = prev_sig != next_sig
+            self._real_teammate_hovers = dict(result.teammate_hovers)
+            self._last_hover_scan_time = result.timestamp
+            self._last_scan_note = ""
+            if not self._sample_mode:
+                self._teammate_hovers = dict(self._real_teammate_hovers)
+                if changed or was_manual:
+                    self._rendered_sig = None
+                    if self._settings_view is None and not (
+                        self._verification_view is not None and self._verification_view.is_showing
+                    ):
+                        self._redraw_canvas(preserve_scroll=True)
+            return
+
+        changed = False
+        for ek, new_pick in result.mapped_picks.items():
+            existing = self._real_current_picks.get(ek)
+            if (
+                existing is None
+                or existing.hero_id != new_pick.hero_id
+                or existing.is_lord != new_pick.is_lord
+            ):
+                changed = True
+            self._real_current_picks[ek] = new_pick
+
+        self._last_scan_time = result.timestamp
+        self._last_scan_detected = result.detected_count
+        self._last_scan_note = ""
+        if not self._sample_mode:
+            self._current_picks = dict(self._real_current_picks)
+            if changed or was_manual or result.detected_count > 0:
+                self._rendered_sig = None
+                if self._settings_view is None and not (
+                    self._verification_view is not None and self._verification_view.is_showing
+                ):
+                    self._redraw_canvas(preserve_scroll=True)
+
+    def _clear_all_picks(self) -> None:
+        self._current_picks.clear()
+        self._teammate_hovers.clear()
+        if not self._sample_mode:
+            self._real_current_picks.clear()
+            self._real_teammate_hovers.clear()
+            self._last_scan_note = ""
+            self._last_scan_detected = 0
+            self._last_hover_scan_time = 0.0
+        self._rendered_sig = None
+        self._redraw_canvas(preserve_scroll=True)
+
+    def _toggle_auto_scan_scoreboard(self) -> None:
+        self.config.auto_scan_scoreboard = not self.config.auto_scan_scoreboard
+        self._scanner.set_enabled(self.config.auto_scan_scoreboard)
+        self._last_scan_note = ""
+        self.config_manager.save(self.config)
+        self._rendered_sig = None
+        self._redraw_canvas(preserve_scroll=True)
+
+    def _trigger_manual_scan(self) -> None:
+        if self._sample_mode:
+            self._current_picks = build_sample_current_picks()
+            self._teammate_hovers = build_sample_teammate_hovers()
+            self._rendered_sig = None
+            self._redraw_canvas(preserve_scroll=True)
+            return
+        self._manual_scan_pending = True
+        self._last_scan_note = "Scanning game screen…"
+        self._rendered_sig = None
+        self._redraw_canvas(preserve_scroll=True)
+        self._scanner.request_scan(force_ocr=True)
+
+    def _draw_current_picks_bar(self, state: AppState, x0: int, y: int, w: int) -> int:
+        assert state.live_game is not None
+        bar_h = max(26, self._sy(28))
+        self.canvas.create_rectangle(
+            x0, y, x0 + w, y + bar_h,
+            fill=COLORS["surface"], outline=COLORS["border"], width=1,
+        )
+        cy = y + bar_h // 2
+
+        total_players = sum(len(t.members) for t in state.live_game.teams)
+        set_count = sum(
+            1
+            for t in state.live_game.teams
+            for m in t.members
+            if m.entry_key in self._current_picks
+        )
+
+        # Pack right-side interactive pills first so left text never collides at 1.5x scale
+        pill_h = max(20, min(bar_h - 6, self._fonts["tiny_b"].metrics("linespace") + 6))
+        py0 = cy - pill_h // 2
+        right_cursor = x0 + w - 8
+
+        def _draw_pill(
+            tag: str,
+            text: str,
+            bg: str,
+            fg: str,
+            bd: str,
+            hover_bg: str,
+            hover_fg: str,
+            on_click: object,
+        ) -> None:
+            nonlocal right_cursor
+            pw = max(50, self._fonts["tiny_b"].measure(text) + 16)
+            px0 = right_cursor - pw
+            rect = self.canvas.create_rectangle(
+                px0, py0, right_cursor, py0 + pill_h,
+                fill=bg, outline=bd, width=1, tags=(tag,),
+            )
+            txt = self.canvas.create_text(
+                px0 + pw // 2, cy, text=text, fill=fg,
+                font=self._fonts["tiny_b"], anchor="center", tags=(tag,),
+            )
+            self.canvas.tag_bind(tag, "<Button-1>", lambda _e, fn=on_click: fn())  # type: ignore[misc]
+            self.canvas.tag_bind(
+                tag,
+                "<Enter>",
+                lambda _e, r=rect, t=txt, hbg=hover_bg, hfg=hover_fg: (
+                    self.canvas.itemconfigure(r, fill=hbg),
+                    self.canvas.itemconfigure(t, fill=hfg),
+                    self.canvas.configure(cursor="hand2"),
+                ),
+            )
+            self.canvas.tag_bind(
+                tag,
+                "<Leave>",
+                lambda _e, r=rect, t=txt, obg=bg, ofg=fg: (
+                    self.canvas.itemconfigure(r, fill=obg),
+                    self.canvas.itemconfigure(t, fill=ofg),
+                    self.canvas.configure(cursor=""),
+                ),
+            )
+            right_cursor = px0 - 6
+
+        hover_count = len(self._teammate_hovers)
+        if set_count > 0 or hover_count > 0:
+            _draw_pill(
+                "picks_clear_btn",
+                "Clear",
+                COLORS["ban_bg"],
+                COLORS["error_fg"],
+                COLORS["ban_border"],
+                "#421C22",
+                "#FFFFFF",
+                self._clear_all_picks,
+            )
+
+        _draw_pill(
+            "picks_scan_now_btn",
+            "Reset Sample" if self._sample_mode else "Scan Now",
+            COLORS["counter_bg"],
+            COLORS["counter_accent"],
+            COLORS["counter_border"],
+            "#1E3D5A",
+            "#FFFFFF",
+            self._trigger_manual_scan,
+        )
+
+        if self.config.auto_scan_scoreboard:
+            _draw_pill(
+                "picks_auto_toggle_btn",
+                "Tab Scan: ON",
+                "#173320",
+                COLORS["green"],
+                "#265936",
+                "#214A2E",
+                "#6EE771",
+                self._toggle_auto_scan_scoreboard,
+            )
+        else:
+            _draw_pill(
+                "picks_auto_toggle_btn",
+                "Tab Scan: OFF",
+                COLORS["surface_alt"],
+                COLORS["text_secondary"],
+                COLORS["border"],
+                "#2B3447",
+                COLORS["text_primary"],
+                self._toggle_auto_scan_scoreboard,
+            )
+
+        # Left side: live status dot + label + concise contextual message
+        if self._sample_mode:
+            dot_col = "#C4B5FD"
+            hv_part = f" · {hover_count} ally hovers" if hover_count > 0 else ""
+            msg = f"{set_count}/{total_players} sample picks{hv_part} · Live preview"
+            msg_fg = COLORS["text_secondary"]
+        elif self._last_scan_note:
+            dot_col = COLORS["amber_fg"]
+            msg = self._last_scan_note
+            msg_fg = COLORS["amber_fg"]
+        elif set_count > 0:
+            dot_col = COLORS["green"]
+            if self._last_scan_time > 0:
+                ts_lbl = datetime.fromtimestamp(self._last_scan_time).strftime("%I:%M:%S %p").lstrip("0")
+                msg = f"{set_count}/{total_players} playing · Tab scanned {ts_lbl} · Watching all game"
+            else:
+                msg = f"{set_count}/{total_players} playing · Watching all game"
+            msg_fg = COLORS["text_secondary"]
+        elif hover_count > 0:
+            dot_col = COLORS["amber_fg"]
+            hv_lbl = "1 teammate hover" if hover_count == 1 else f"{hover_count} teammate hovers"
+            msg = f"Pick/Ban · {hv_lbl} detected · Watching for Tab all game"
+            msg_fg = COLORS["amber_fg"]
+        elif self.config.auto_scan_scoreboard:
+            dot_col = COLORS["counter_accent"]
+            msg = "Watching Pick/Ban hovers & Tab scoreboard all game"
+            msg_fg = COLORS["text_secondary"]
+        else:
+            dot_col = COLORS["text_tertiary"]
+            msg = "Tab & Pick/Ban auto-scan paused"
+            msg_fg = COLORS["text_tertiary"]
+
+        lx = x0 + 10
+        self.canvas.create_oval(lx, cy - 3, lx + 7, cy + 4, fill=dot_col, outline="")
+        lx += 12
+        hdr_lbl = "LIVE PICKS"
+        self.canvas.create_text(
+            lx, cy, text=hdr_lbl, fill=COLORS["text_primary"],
+            font=self._fonts["tiny_b"], anchor="w",
+        )
+        lx += self._fonts["tiny_b"].measure(hdr_lbl) + 8
+        avail_msg_w = max(60, right_cursor - lx - 6)
+        disp_msg = self._truncate_text(msg, self._fonts["small"], avail_msg_w)
+        self.canvas.create_text(
+            lx, cy, text=disp_msg, fill=msg_fg,
+            font=self._fonts["small"], anchor="w",
+        )
+
+        return y + bar_h
+
     def _draw_team_table(
         self,
         state: AppState,
@@ -1295,7 +1963,7 @@ class RivalsLiveApp:
         accent = COLORS["team1_accent"] if is_first else COLORS["team2_accent"]
         hdr_h = max(26, self._sy(28))
         two_line_min = self._fonts["small_b"].metrics("linespace") + self._fonts["tiny"].metrics("linespace") + 10
-        row_h = max(33, self._sy(35), two_line_min)
+        row_h = max(40, self._sy(40), two_line_min)
         total_h = 2 + hdr_h + 1 + max(1, len(team.members)) * row_h
 
         # Outer card background + border
@@ -1306,17 +1974,24 @@ class RivalsLiveApp:
         # Top team accent strip
         self.canvas.create_rectangle(x0 + 1, y + 1, x0 + w - 1, y + 3, fill=accent, outline="")
 
-        # Column x-coordinates (responsive to width)
+        # Scaled hero portrait sizes inside live game rows
+        slot_sz = min(row_h - 8, max(32, int(round(32 * min(1.22, self.config.text_scale)))))
+        hero_icon_sz = min(row_h - 10, max(30, int(round(30 * min(1.16, self.config.text_scale)))))
+        if w < 840:
+            hero_icon_sz = min(hero_icon_sz, 31)
+
+        # Column x-coordinates (responsive to width, balancing Name + Lv, enlarged Now & Top Heroes)
         c_player = x0 + 10
-        c_rank = x0 + int(w * 0.235)
-        c_peak = x0 + int(w * 0.380)
-        c_wr = x0 + int(w * 0.560)      # centered
-        c_streak = x0 + int(w * 0.655)  # centered
-        c_heroes = x0 + int(w * 0.705)
+        c_now = x0 + int(w * 0.256)      # centered enlarged current hero portrait slot
+        c_rank = x0 + int(w * 0.296)
+        c_peak = x0 + int(w * 0.432)
+        c_wr = x0 + int(w * 0.598)       # centered
+        c_streak = x0 + int(w * 0.672)   # centered
+        c_heroes = x0 + int(w * 0.714)
 
         rank_col_w = c_peak - c_rank
-        peak_col_w = (c_wr - 44) - c_peak
-        player_max_px = max(90, c_rank - c_player - 58)
+        peak_col_w = (c_wr - 36) - c_peak
+        player_right_limit = c_now - (slot_sz // 2 + 6)
 
         # Header band
         hy = y + 3
@@ -1327,6 +2002,7 @@ class RivalsLiveApp:
             c_player, hcy, text=team.label,
             fill=COLORS["text_primary"], font=self._fonts["h3"], anchor="w",
         )
+        team_hdr_right_limit = c_now - max(22, self._fonts["small_b"].measure("Now") // 2 + 8)
         if team.average_rs_int is not None:
             lbl_w = self._fonts["h3"].measure(team.label)
             avg_x = c_player + lbl_w + 8
@@ -1340,26 +2016,36 @@ class RivalsLiveApp:
             full_avg_w = self._fonts["small_b"].measure(avg_txt) + (
                 4 + self._fonts["small_b"].measure(diff_txt) if diff_txt else 0
             )
-            if avg_x + full_avg_w > c_rank - 8:
+            if avg_x + full_avg_w > team_hdr_right_limit:
                 avg_txt = str(team.average_rs_int)
                 full_avg_w = self._fonts["small_b"].measure(avg_txt) + (
                     4 + self._fonts["small_b"].measure(diff_txt) if diff_txt else 0
                 )
-            if avg_x + self._fonts["small_b"].measure(avg_txt) <= c_rank - 6:
+            if avg_x + self._fonts["small_b"].measure(avg_txt) <= team_hdr_right_limit:
                 self.canvas.create_text(
                     avg_x, hcy, text=avg_txt,
                     fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="w",
                 )
-                if diff_txt and (avg_x + full_avg_w <= c_rank - 6):
+                if diff_txt and (avg_x + full_avg_w <= team_hdr_right_limit):
                     diff_x = avg_x + self._fonts["small_b"].measure(avg_txt) + 4
                     self.canvas.create_text(
                         diff_x, hcy, text=diff_txt,
                         fill=diff_col, font=self._fonts["small_b"], anchor="w",
                     )
 
-        self.canvas.create_text(c_rank, hcy, text="Current Rank", fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="w")
-        self.canvas.create_text(c_peak, hcy, text="Peak (All)", fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="w")
-        self.canvas.create_text(c_wr, hcy, text="Comp WR", fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="center")
+        rank_hdr = "Current Rank" if self._fonts["small_b"].measure("Current Rank") <= rank_col_w - 6 else "Rank"
+        peak_hdr = "Peak (All)" if self._fonts["small_b"].measure("Peak (All)") <= peak_col_w + 4 else "Peak"
+        wr_gap = c_streak - c_wr
+        wr_hdr = (
+            "Comp WR"
+            if (self._fonts["small_b"].measure("Comp WR") + self._fonts["small_b"].measure("Streak")) // 2 + 6 <= wr_gap
+            else "WR"
+        )
+
+        self.canvas.create_text(c_now, hcy, text="Now", fill=COLORS["counter_accent"], font=self._fonts["small_b"], anchor="center")
+        self.canvas.create_text(c_rank, hcy, text=rank_hdr, fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="w")
+        self.canvas.create_text(c_peak, hcy, text=peak_hdr, fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="w")
+        self.canvas.create_text(c_wr, hcy, text=wr_hdr, fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="center")
         self.canvas.create_text(c_streak, hcy, text="Streak", fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="center")
         self.canvas.create_text(c_heroes, hcy, text="Top Heroes", fill=COLORS["text_secondary"], font=self._fonts["small_b"], anchor="w")
 
@@ -1378,9 +2064,20 @@ class RivalsLiveApp:
             extras = state.profiles_by_uid.get(member.uid) if member.uid else None
             recent = state.recent_by_uid.get(member.uid) if member.uid else None
             is_self = member.uid is not None and member.uid == current_uid
+            pick = self._current_picks.get(member.entry_key)
+            is_hover_slot = False
+            if pick is None and is_first:
+                pick = self._teammate_hovers.get(member.entry_key)
+                is_hover_slot = pick is not None
+            pick_hero = get_hero(pick.hero_id) if pick is not None else None
 
-            # Col 1: Role bar + Avatar + Name + Badges
-            role_col = ROLE_BAR_COLORS.get(member.primary_role, COLORS["text_tertiary"])
+            # Col 1: Role bar (reflects current hero role when known) + Avatar + Name + Badges
+            active_role = (
+                pick_hero.roles[0]
+                if (pick_hero is not None and len(pick_hero.roles) == 1)
+                else member.primary_role
+            )
+            role_col = ROLE_BAR_COLORS.get(active_role, COLORS["text_tertiary"])
             self.canvas.create_rectangle(c_player, ry + 5, c_player + 3, ry + row_h - 5, fill=role_col, outline="")
             self._draw_canvas_icon(c_player + 8, ry + (row_h - 24) // 2, member.icon_url, 24, 24)
 
@@ -1389,21 +2086,90 @@ class RivalsLiveApp:
                 COLORS["text_tertiary"] if member.uid is None else COLORS["text_primary"]
             )
             name_font = self._fonts["body_b"] if is_self else self._fonts["body"]
-            disp_name = self._truncate_text(member.name, name_font, player_max_px)
+            player_level = _resolve_player_level(member, extras, state.player, is_self)
+            lvl_txt = f"Lv{player_level}" if player_level is not None else None
+            lvl_w = (self._fonts["tiny_b"].measure(lvl_txt) + 6) if lvl_txt is not None else 0
+
+            # Reserve exact width for level pill + party dot + status badges so long names never collide with Now
+            reserved_px = 0
+            if lvl_txt is not None:
+                reserved_px += 5 + lvl_w
+            if member.party_color:
+                reserved_px += 11
+            if member.is_ai:
+                reserved_px += self._fonts["tiny_b"].measure("BOT") + 12
+            if member.is_wintrader:
+                reserved_px += self._fonts["tiny_b"].measure("WT") + 12
+
+            avail_name_px = max(46, (player_right_limit - name_x) - reserved_px)
+            disp_name = self._truncate_text(member.name, name_font, avail_name_px)
             self.canvas.create_text(name_x, cy, text=disp_name, fill=name_fg, font=name_font, anchor="w")
 
             badge_x = name_x + name_font.measure(disp_name) + 5
-            if member.party_color:
+            if lvl_txt is not None and badge_x + lvl_w <= player_right_limit:
+                bh = max(14, self._fonts["tiny_b"].metrics("linespace") + 2)
+                self.canvas.create_rectangle(
+                    badge_x, cy - bh // 2, badge_x + lvl_w, cy + bh // 2,
+                    fill=COLORS["badge_bg"], outline="#2F384D", width=1,
+                )
+                self.canvas.create_text(
+                    badge_x + lvl_w // 2, cy, text=lvl_txt,
+                    fill=COLORS["text_secondary"], font=self._fonts["tiny_b"], anchor="center",
+                )
+                badge_x += lvl_w + 5
+            if member.party_color and badge_x + 7 <= player_right_limit:
                 self.canvas.create_oval(
                     badge_x, cy - 3, badge_x + 7, cy + 4,
                     fill=member.party_color, outline="",
                 )
                 badge_x += 11
-            if member.is_ai:
+            if member.is_ai and badge_x + 24 <= player_right_limit:
                 bw = self._draw_badge(badge_x, cy, "BOT", COLORS["border"], COLORS["text_secondary"])
                 badge_x += bw + 4
-            if member.is_wintrader:
+            if member.is_wintrader and badge_x + 22 <= player_right_limit:
                 self._draw_badge(badge_x, cy, "WT", COLORS["error_bg"], COLORS["error_fg"])
+
+            # Col 1b: Currently Playing Hero ('Now') — read-only live Tab / Pick-Ban detection
+            sx0 = c_now - slot_sz // 2
+            sy0 = cy - slot_sz // 2
+            if pick is not None and pick_hero is not None:
+                pick_tag = f"now_pick_{team.side}_{r_idx}"
+                slot_outline = COLORS["amber_fg"] if is_hover_slot else (COLORS["counter_accent"] if is_first else COLORS["red"])
+                self.canvas.create_rectangle(
+                    sx0, sy0, sx0 + slot_sz, sy0 + slot_sz,
+                    fill=COLORS["bg"], outline=slot_outline, width=1, tags=(pick_tag,),
+                )
+                pick_canon = canonical_ban_hero_id(pick_hero.id)
+                use_lord = pick.is_lord or any(
+                    canonical_ban_hero_id(th.hero_id) == pick_canon and th.is_lord
+                    for th in (member.top_heroes + member.proficiency_heroes)
+                )
+                self._draw_canvas_icon(
+                    sx0 + 1, sy0 + 1, pick_hero.icon_for(lord=use_lord), slot_sz - 2, slot_sz - 2, tags=(pick_tag,)
+                )
+                tip_txt = f"Hovering (Pick/Ban): {pick_hero.name}" if is_hover_slot else f"Playing: {pick_hero.name}"
+                if not is_first:
+                    counters = self._counter_names_for_hero(pick_hero.id)
+                    if counters:
+                        tip_txt += f" · Counters: {', '.join(counters)}"
+                self.canvas.tag_bind(
+                    pick_tag,
+                    "<Enter>",
+                    lambda _e, cx_tip=c_now, by_tip=sy0 + slot_sz + 4, txt=tip_txt: (
+                        self._show_tooltip(cx_tip, by_tip, txt),
+                    ),
+                )
+                self.canvas.tag_bind(
+                    pick_tag,
+                    "<Leave>",
+                    lambda _e: self._clear_tooltip(),
+                )
+            else:
+                self.canvas.create_text(
+                    c_now, cy, text="-",
+                    fill=COLORS["text_tertiary"], font=self._fonts["small"],
+                    anchor="center",
+                )
 
             # Col 2: Current Rank
             if member.rank_info is not None:
@@ -1498,30 +2264,60 @@ class RivalsLiveApp:
                     fill=COLORS["text_tertiary"], font=self._fonts["small"], anchor="center",
                 )
 
-            # Col 6: Top Heroes (up to 4 inline)
+            # Col 6: Top Heroes (up to 4 inline; enlarged portrait + WR with hero Lv below)
             if member.top_heroes:
                 hx = c_heroes
                 hero_area_end = x0 + w - 8
-                stat_sample_w = self._fonts["tiny_b"].measure("100%")
-                min_slot = max(54, 28 + stat_sample_w + 6)
-                slot_step = max(min_slot, (hero_area_end - c_heroes) // 4)
+                stat_sample_w = max(
+                    self._fonts["tiny_b"].measure("100%"),
+                    self._fonts["tiny_b"].measure("Lv99"),
+                )
+                txt_gap = 4
+                min_slot = max(62, hero_icon_sz + txt_gap + stat_sample_w + 4)
+                avail_w = max(min_slot, hero_area_end - c_heroes)
+                fit_slots = max(1, min(4, avail_w // min_slot))
+                slot_step = max(min_slot, avail_w // fit_slots)
+                active_hid = pick.hero_id if pick is not None else None
+                active_canon = canonical_ban_hero_id(active_hid) if active_hid is not None else None
                 for hero in member.top_heroes[:4]:
                     if hx + min_slot - 4 > hero_area_end:
                         break
-                    self._draw_canvas_icon(hx, ry + (row_h - 24) // 2, hero.icon_url, 24, 24)
-                    if hero.winrate is not None:
+                    iy = ry + (row_h - hero_icon_sz) // 2
+                    if active_canon is not None and canonical_ban_hero_id(hero.hero_id) == active_canon:
+                        self.canvas.create_rectangle(
+                            hx - 1, iy - 1, hx + hero_icon_sz + 1, iy + hero_icon_sz + 1,
+                            fill="", outline=COLORS["counter_accent"] if is_first else COLORS["red"], width=1,
+                        )
+                    self._draw_canvas_icon(hx, iy, hero.icon_url, hero_icon_sz, hero_icon_sz)
+                    stat_x = hx + hero_icon_sz + txt_gap
+                    if hero.winrate is not None and hero.proficiency_level is not None:
+                        wr_fg = COLORS["green"] if hero.winrate >= 50 else COLORS["red"]
+                        lvl_fg = proficiency_color(hero.proficiency_level)
+                        self.canvas.create_text(
+                            stat_x, ry + top_line_off, text=f"{hero.winrate}%",
+                            fill=wr_fg, font=self._fonts["tiny_b"], anchor="w",
+                        )
+                        self.canvas.create_text(
+                            stat_x, ry + bot_line_off, text=f"Lv{hero.proficiency_level}",
+                            fill=lvl_fg, font=self._fonts["tiny_b"], anchor="w",
+                        )
+                    elif hero.winrate is not None:
                         stat_fg = COLORS["green"] if hero.winrate >= 50 else COLORS["red"]
-                        stat_txt = f"{hero.winrate}%"
+                        self.canvas.create_text(
+                            stat_x, cy, text=f"{hero.winrate}%",
+                            fill=stat_fg, font=self._fonts["tiny_b"], anchor="w",
+                        )
                     elif hero.proficiency_level is not None:
                         stat_fg = proficiency_color(hero.proficiency_level)
-                        stat_txt = f"Lv{hero.proficiency_level}"
+                        self.canvas.create_text(
+                            stat_x, cy, text=f"Lv{hero.proficiency_level}",
+                            fill=stat_fg, font=self._fonts["tiny_b"], anchor="w",
+                        )
                     else:
-                        stat_fg = COLORS["text_secondary"]
-                        stat_txt = hero.stat_text
-                    self.canvas.create_text(
-                        hx + 27, cy, text=stat_txt,
-                        fill=stat_fg, font=self._fonts["tiny_b"], anchor="w",
-                    )
+                        self.canvas.create_text(
+                            stat_x, cy, text=hero.stat_text,
+                            fill=COLORS["text_secondary"], font=self._fonts["tiny_b"], anchor="w",
+                        )
                     hx += slot_step
             else:
                 self.canvas.create_text(
@@ -1624,7 +2420,7 @@ class RivalsLiveApp:
         inner_w = w - 24
         subhdr_step = max(22, self._sy(22))
 
-        if not analysis.has_recommendations:
+        if not analysis.has_recommendations and not analysis.avoided_hover_heroes:
             self.canvas.create_text(
                 inner_x, cur_y + 8,
                 text="Not enough enemy hero history yet to explain ban recommendations.",
@@ -1632,6 +2428,23 @@ class RivalsLiveApp:
             )
             cur_y += max(30, self._sy(30))
         else:
+            if analysis.avoided_hover_heroes:
+                av_h = max(26, self._sy(26))
+                self.canvas.create_rectangle(
+                    inner_x, cur_y, inner_x + inner_w, cur_y + av_h,
+                    fill=COLORS["ally_bg"], outline=COLORS["ally_border"], width=1,
+                )
+                parts_txt = ", ".join(
+                    f"{hname} ({', '.join(allies)})" for _hid, hname, allies in analysis.avoided_hover_heroes
+                )
+                av_txt = f"Teammate Hovers Avoided: {parts_txt}"
+                self.canvas.create_text(
+                    inner_x + 10, cur_y + av_h // 2,
+                    text=self._truncate_text(av_txt, self._fonts["small_b"], inner_w - 20),
+                    fill=COLORS["green"], font=self._fonts["small_b"], anchor="w",
+                )
+                cur_y += av_h + 10
+
             # 1) Top 4 Recommended Ban Detail Cards (2 columns × up to 2 rows)
             all_recs: List[BanRecommendation] = (list(analysis.primary_bans) + list(analysis.backup_bans))[:4]
             if all_recs:
@@ -1778,6 +2591,8 @@ class RivalsLiveApp:
 
         ix = x + 10 + sw + 8
         self._draw_canvas_icon(ix, y + 8, rec.icon_url, 34, 34)
+        if rec.hover_warning:
+            self._draw_warning_badge(ix + 32, y + 11, size=15)
 
         # Status badge + score (right aligned)
         if rec.promoted or is_flex:
@@ -1867,13 +2682,19 @@ class RivalsLiveApp:
                 fill="#2DD4BF", font=self._fonts["small_b"], anchor="w",
             )
 
-        note_fg = (
-            COLORS["amber_fg"]
-            if is_contested
-            else (COLORS["blue"] if (rec.promoted or is_flex) else (COLORS["error_fg"] if rec.head_to_head else COLORS["text_secondary"]))
-        )
+        note_txt = rec.adjustment_note
+        if rec.hover_warning:
+            hv_names = ", ".join(rec.hovered_by_allies) or "Teammate"
+            note_txt = f"⚠ Teammate hovering ({hv_names}) · {note_txt}"
+            note_fg = COLORS["amber_fg"]
+        else:
+            note_fg = (
+                COLORS["amber_fg"]
+                if is_contested
+                else (COLORS["blue"] if (rec.promoted or is_flex) else (COLORS["error_fg"] if rec.head_to_head else COLORS["text_secondary"]))
+            )
         self.canvas.create_text(
-            x + 10, y_note, text=self._truncate_text(rec.adjustment_note, self._fonts["small"], w - 20),
+            x + 10, y_note, text=self._truncate_text(note_txt, self._fonts["small"], w - 20),
             fill=note_fg, font=self._fonts["small"], anchor="w",
         )
 
@@ -1907,6 +2728,8 @@ class RivalsLiveApp:
 
         ix = x + 10 + sw + 8
         self._draw_canvas_icon(ix, y + 8, cban.icon_url, 32, 32)
+        if cban.hover_warning:
+            self._draw_warning_badge(ix + 30, y + 10, size=14)
 
         nx = ix + 40
         score_str = str(round(cban.score))
@@ -2212,6 +3035,42 @@ class RivalsLiveApp:
         self.canvas.create_text(x + bw // 2, cy, text=text, fill=fg, font=self._fonts["tiny_b"], anchor="center")
         return bw
 
+    def _draw_warning_badge(
+        self,
+        cx: int,
+        cy: int,
+        size: int = 14,
+        tags: Tuple[str, ...] = (),
+    ) -> None:
+        """Draw a razor-sharp amber warning triangle with '!' mark on recommended ban tiles."""
+        r = size / 2.0
+        pts = [
+            cx, cy - r,
+            cx + r * 1.08, cy + r * 0.88,
+            cx - r * 1.08, cy + r * 0.88,
+        ]
+        self.canvas.create_polygon(
+            pts,
+            fill="#F59E0B",
+            outline="#11151E",
+            width=1.5,
+            tags=tags,
+        )
+        self.canvas.create_line(
+            cx, cy - r * 0.42, cx, cy + r * 0.24,
+            fill="#11151E",
+            width=max(1.6, size * 0.14),
+            capstyle="round",
+            tags=tags,
+        )
+        dot_r = max(0.9, size * 0.08)
+        self.canvas.create_oval(
+            cx - dot_r, cy + r * 0.46 - dot_r, cx + dot_r, cy + r * 0.46 + dot_r,
+            fill="#11151E",
+            outline="",
+            tags=tags,
+        )
+
     def _truncate_text(self, text: str, font: tkfont.Font, max_px: int) -> str:
         if font.measure(text) <= max_px:
             return text
@@ -2298,6 +3157,14 @@ class RivalsLiveApp:
         cached = self._photo_cache.get(key)
         if cached is not None:
             return self.canvas.create_image(x, y, image=cached, anchor="nw", tags=tags)
+        # Bundled local:// hero & rank icons load from disk in <0.5ms — paint synchronously
+        # so all 12 'Now' portraits appear together instantaneously with zero placeholder lag!
+        if url.startswith("local://"):
+            pil_img = self.icon_cache.get_image(url, (w, h))
+            if pil_img is not None:
+                photo = ImageTk.PhotoImage(pil_img)
+                self._photo_cache[key] = photo
+                return self.canvas.create_image(x, y, image=photo, anchor="nw", tags=tags)
         blank = self._get_blank_photo(w, h)
         item_id = self.canvas.create_image(x, y, image=blank, anchor="nw", tags=tags)
         already_queued = (
@@ -2348,17 +3215,23 @@ class RivalsLiveApp:
         self.scrollbar.set(lo, hi)
 
     def _lobby_key_scroll(self, delta_px: float) -> None:
-        if self._settings_view is not None:
+        if self._settings_view is not None or (
+            self._verification_view is not None and self._verification_view.is_showing
+        ):
             return
         self._queue_scroll_delta(delta_px)
 
     def _lobby_key_scroll_to(self, target_y: int) -> None:
-        if self._settings_view is not None:
+        if self._settings_view is not None or (
+            self._verification_view is not None and self._verification_view.is_showing
+        ):
             return
         self._scroll_to_y(target_y)
 
     def _on_mousewheel(self, event: tk.Event) -> None:  # type: ignore[type-arg]
-        if self._settings_view is not None:
+        if self._settings_view is not None or (
+            self._verification_view is not None and self._verification_view.is_showing
+        ):
             return
         try:
             if event.widget is not None and event.widget.winfo_toplevel() is not self.root:
@@ -2408,6 +3281,8 @@ class RivalsLiveApp:
     def _on_configure(self, event: tk.Event) -> None:  # type: ignore[type-arg]
         if event.widget is not self.root:
             return
+        if self._verification_view is not None and self._verification_view.is_showing:
+            self._verification_view.notify_parent_moved()
         now = time.monotonic()
         if now - self._last_geometry_save >= 1.5:
             self._last_geometry_save = now
@@ -2415,6 +3290,13 @@ class RivalsLiveApp:
             self.config_manager.save(self.config)
 
     def _on_close(self) -> None:
+        if self._wv_drain_after_id is not None:
+            try:
+                self.root.after_cancel(self._wv_drain_after_id)
+            except tk.TclError:
+                pass
+            self._wv_drain_after_id = None
+        self._wv_transport.close()
         if self._settings_view is not None:
             self._settings_view.cleanup()
             self._settings_view = None
@@ -2424,7 +3306,11 @@ class RivalsLiveApp:
         except Exception:
             pass
         destroy_win32_icons(self._win32_icons)
+        self._scanner.stop()
         self.worker.stop()
+        if self._verification_view is not None:
+            self._verification_view.cleanup()
+            self._verification_view = None
         self.icon_cache.close()
         self._api_cache.flush()
         self._icon_executor.shutdown(wait=False, cancel_futures=True)

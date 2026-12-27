@@ -21,6 +21,16 @@ TEXT_SCALE_MIN = 0.80
 TEXT_SCALE_MAX = 1.50
 DEFAULT_TEXT_SCALE = 1.00
 DEFAULT_ENHANCED_TEAMUP_BASE_PTS = 9.5  # Matches default individual hero play rate (9.5)
+MAX_H2H_PER_PLAYER_MIN = 0
+MAX_H2H_PER_PLAYER_MAX = 20
+DEFAULT_MAX_H2H_PER_PLAYER = 1
+TEAMMATE_HOVER_MODES: Tuple[str, ...] = ("avoid", "warn", "ignore")
+DEFAULT_TEAMMATE_HOVER_MODE = "warn"
+
+
+def _normalize_hover_mode(val: Any) -> str:
+    txt = str(val or "").strip().lower()
+    return txt if txt in TEAMMATE_HOVER_MODES else DEFAULT_TEAMMATE_HOVER_MODE
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -55,6 +65,8 @@ class BanWeights:
     enemy_dropoff: float = 20.0       # 20% default -> 0.50x Enemy Dropoff
     enhanced_teamup: float = 10.0     # 10% default -> up to +9.5 Team-Up bonus
     ally_protection: float = 20.0     # 20% default -> 1.00x Ally Cost
+    max_h2h_per_player: int = DEFAULT_MAX_H2H_PER_PLAYER
+    teammate_hover_mode: str = DEFAULT_TEAMMATE_HOVER_MODE
 
     def clamped(self) -> "BanWeights":
         return BanWeights(
@@ -69,6 +81,10 @@ class BanWeights:
             enemy_dropoff=round(_clamp(self.enemy_dropoff, 0.0, 100.0), 2),
             enhanced_teamup=round(_clamp(self.enhanced_teamup, 0.0, 100.0), 2),
             ally_protection=round(_clamp(self.ally_protection, 0.0, 100.0), 2),
+            max_h2h_per_player=int(
+                _clamp(round(_safe_float(self.max_h2h_per_player, DEFAULT_MAX_H2H_PER_PLAYER)), MAX_H2H_PER_PLAYER_MIN, MAX_H2H_PER_PLAYER_MAX)
+            ),
+            teammate_hover_mode=_normalize_hover_mode(self.teammate_hover_mode),
         )
 
     def normalized_core(self) -> Tuple[float, float, float, float, float, float]:
@@ -115,7 +131,7 @@ class BanWeights:
         ally_mult = min(3.0, 1.00 * (s_ally / 20.0))
         return (hero_mult, drop_mult, teamup_max, ally_mult)
 
-    def to_dict(self) -> Dict[str, float]:
+    def to_dict(self) -> Dict[str, Any]:
         c = self.clamped()
         return {
             "peak_rank": c.peak_rank,
@@ -129,6 +145,8 @@ class BanWeights:
             "enemy_dropoff": c.enemy_dropoff,
             "enhanced_teamup": c.enhanced_teamup,
             "ally_protection": c.ally_protection,
+            "max_h2h_per_player": c.max_h2h_per_player,
+            "teammate_hover_mode": c.teammate_hover_mode,
         }
 
     @classmethod
@@ -165,6 +183,10 @@ class BanWeights:
             enemy_dropoff=enemy_drop_w,
             enhanced_teamup=teamup_w,
             ally_protection=ally_w,
+            max_h2h_per_player=int(
+                round(_safe_float(raw.get("max_h2h_per_player"), defaults.max_h2h_per_player))
+            ),
+            teammate_hover_mode=_normalize_hover_mode(raw.get("teammate_hover_mode")),
         ).clamped()
 
 
@@ -241,6 +263,7 @@ class AppConfig:
     always_on_top: bool = False
     manual_uid: Optional[str] = None
     auto_detect: bool = True
+    auto_scan_scoreboard: bool = True
     text_scale: float = DEFAULT_TEXT_SCALE
     ban_weights: BanWeights = field(default_factory=BanWeights)
     counter_matchups: Optional[CounterMatchupMap] = None
@@ -289,6 +312,7 @@ class ConfigManager:
                 always_on_top=bool(raw.get("always_on_top", False)),
                 manual_uid=(str(raw["manual_uid"]).strip() if raw.get("manual_uid") else None),
                 auto_detect=bool(raw.get("auto_detect", True)),
+                auto_scan_scoreboard=bool(raw.get("auto_scan_scoreboard", True)),
                 text_scale=text_scale,
                 ban_weights=BanWeights.from_dict(raw.get("ban_weights")),
                 counter_matchups=deserialize_counter_matchups(raw.get("counter_matchups")),
@@ -309,6 +333,7 @@ class ConfigManager:
                 "always_on_top": bool(config.always_on_top),
                 "manual_uid": config.manual_uid,
                 "auto_detect": bool(config.auto_detect),
+                "auto_scan_scoreboard": bool(config.auto_scan_scoreboard),
                 "text_scale": round(_clamp(config.text_scale, TEXT_SCALE_MIN, TEXT_SCALE_MAX), 2),
                 "ban_weights": config.ban_weights.to_dict(),
                 "counter_matchups": serialized_counters,

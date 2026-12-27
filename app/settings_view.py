@@ -14,7 +14,11 @@ from .config import (
     AppConfig,
     BanWeights,
     CounterMatchupMap,
+    DEFAULT_MAX_H2H_PER_PLAYER,
+    DEFAULT_TEAMMATE_HOVER_MODE,
     DEFAULT_TEXT_SCALE,
+    MAX_H2H_PER_PLAYER_MAX,
+    MAX_H2H_PER_PLAYER_MIN,
     TEXT_SCALE_MAX,
     TEXT_SCALE_MIN,
     matchups_equal_default,
@@ -120,6 +124,7 @@ def _clone_config(cfg: AppConfig) -> AppConfig:
         always_on_top=cfg.always_on_top,
         manual_uid=cfg.manual_uid,
         auto_detect=cfg.auto_detect,
+        auto_scan_scoreboard=cfg.auto_scan_scoreboard,
         text_scale=cfg.text_scale,
         ban_weights=BanWeights(**cfg.ban_weights.to_dict()),
         counter_matchups=(
@@ -506,6 +511,52 @@ class SettingsView(tk.Frame):
             btn.pack(side="left", padx=(0, 6))
             self._text_preset_btns[pct] = btn
 
+        # Tab Scoreboard Auto-Scan Card
+        scan_card = tk.Frame(
+            frame,
+            bg=COLORS["surface"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=18,
+            pady=12,
+        )
+        scan_card.pack(fill="x", pady=(12, 0))
+
+        scan_left = tk.Frame(scan_card, bg=COLORS["surface"])
+        scan_left.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            scan_left,
+            text="In-Match Hero Detection (Tab Scoreboard)",
+            bg=COLORS["surface"],
+            fg=COLORS["text_primary"],
+            font=self._fonts["body_b"],
+        ).pack(anchor="w")
+
+        tk.Label(
+            scan_left,
+            text="Passively captures your game monitor when you press Tab in a match to show every player's current hero (100% external, anti-cheat safe).",
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            font=self._fonts["small"],
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        self._scan_toggle_btn = tk.Button(
+            scan_card,
+            text="",
+            command=self._toggle_auto_scan,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            font=self._fonts["small_b"],
+            cursor="hand2",
+        )
+        self._scan_toggle_btn.pack(side="right", padx=(12, 0))
+        self._refresh_scan_toggle_btn()
+
         # Live Preview Card
         preview_card = tk.Frame(
             frame,
@@ -547,6 +598,33 @@ class SettingsView(tk.Frame):
         self._draft.text_scale = round(pct / 100.0, 2)
         self._refresh_text_controls()
         self._schedule_live_preview()
+
+    def _toggle_auto_scan(self) -> None:
+        self._draft.auto_scan_scoreboard = not self._draft.auto_scan_scoreboard
+        self._refresh_scan_toggle_btn()
+        self._schedule_live_preview()
+
+    def _refresh_scan_toggle_btn(self) -> None:
+        if not hasattr(self, "_scan_toggle_btn"):
+            return
+        if self._draft.auto_scan_scoreboard:
+            self._scan_toggle_btn.configure(text="Auto-Scan on Tab: ON")
+            set_button_colors(
+                self._scan_toggle_btn,
+                bg="#1D3624",
+                fg=COLORS["green"],
+                hover_bg="#274A31",
+                hover_fg="#6EE771",
+            )
+        else:
+            self._scan_toggle_btn.configure(text="Auto-Scan on Tab: OFF")
+            set_button_colors(
+                self._scan_toggle_btn,
+                bg=COLORS["surface_alt"],
+                fg=COLORS["text_secondary"],
+                hover_bg="#2B3447",
+                hover_fg=COLORS["text_primary"],
+            )
 
     def _refresh_text_controls(self) -> None:
         pct = int(round(self._draft.text_scale * 100))
@@ -673,7 +751,7 @@ class SettingsView(tk.Frame):
         reset_w_btn = tk.Button(
             top_strip,
             text="Reset Weights",
-            command=lambda: self._apply_weight_preset(BanWeights()),
+            command=lambda: self._apply_weight_preset(BanWeights(), reset_h2h=True),
             relief="flat",
             bd=0,
             padx=9,
@@ -1052,6 +1130,218 @@ class SettingsView(tk.Frame):
             imp_lbl.pack(fill="x")
             self._equity_impact_labels[field_name] = imp_lbl
 
+            # Place Max Head-to-Heads Per Player input directly beneath Ally Cost (Teammate Protection)
+            if field_name == "ally_protection":
+                h2h_bg = "#131823"
+                h2h_row = tk.Frame(
+                    strat_card,
+                    bg=h2h_bg,
+                    highlightthickness=1,
+                    highlightbackground="#222A3C",
+                    padx=8,
+                    pady=6,
+                )
+                h2h_row.pack(fill="x", pady=(2, 4))
+                h2h_row.columnconfigure(0, weight=1, minsize=231)
+                h2h_row.columnconfigure(1, weight=0, minsize=230)
+                h2h_row.columnconfigure(2, weight=0, minsize=175)
+
+                h_info = tk.Frame(h2h_row, bg=h2h_bg)
+                h_info.grid(row=0, column=0, sticky="ew")
+
+                tk.Label(
+                    h_info,
+                    text="↳ Max Head-to-Heads Per Player",
+                    bg=h2h_bg,
+                    fg="#86EFAC",
+                    font=self._fonts["small_b"],
+                ).pack(anchor="w")
+
+                tk.Label(
+                    h_info,
+                    text="Caps H2H matchups per teammate, chosen by largest rating gap vs. any enemy (0 = disable H2H)",
+                    bg=h2h_bg,
+                    fg=COLORS["text_tertiary"],
+                    font=self._fonts["tiny"],
+                ).pack(anchor="w", padx=(12, 0))
+
+                ctrl_wrap = tk.Frame(h2h_row, bg=h2h_bg, width=230, height=30)
+                ctrl_wrap.grid(row=0, column=1, sticky="ew")
+                ctrl_wrap.pack_propagate(False)
+
+                ctrl_inner = tk.Frame(ctrl_wrap, bg=h2h_bg)
+                ctrl_inner.pack(anchor="center", pady=2)
+
+                self._h2h_dec_btn = tk.Button(
+                    ctrl_inner,
+                    text="−",
+                    command=lambda: self._step_max_h2h(-1),
+                    relief="flat",
+                    bd=0,
+                    width=3,
+                    pady=1,
+                    font=self._fonts["body_b"],
+                    cursor="hand2",
+                )
+                set_button_colors(
+                    self._h2h_dec_btn,
+                    bg=COLORS["surface_alt"],
+                    fg=COLORS["text_primary"],
+                    hover_bg="#2B3447",
+                    hover_fg="#FFFFFF",
+                )
+                self._h2h_dec_btn.pack(side="left", padx=(0, 6))
+
+                self._h2h_var = tk.StringVar(value=str(self._draft.ban_weights.max_h2h_per_player))
+                self._h2h_syncing = False
+                self._h2h_var.trace_add("write", self._on_max_h2h_text_changed)
+
+                vcmd = (self.register(self._validate_h2h_digits), "%P")
+                self._h2h_entry = tk.Entry(
+                    ctrl_inner,
+                    textvariable=self._h2h_var,
+                    validate="key",
+                    validatecommand=vcmd,
+                    width=5,
+                    justify="center",
+                    bg=COLORS["surface"],
+                    fg=COLORS["text_primary"],
+                    insertbackground=COLORS["text_primary"],
+                    relief="flat",
+                    highlightthickness=1,
+                    highlightbackground=COLORS["border"],
+                    highlightcolor="#4AAC4D",
+                    font=self._fonts["body_b"],
+                )
+                self._h2h_entry.pack(side="left", ipady=2)
+                self._h2h_entry.bind("<FocusOut>", lambda _e: self._commit_max_h2h_entry())
+                self._h2h_entry.bind("<Return>", lambda _e: self._commit_max_h2h_entry())
+
+                self._h2h_inc_btn = tk.Button(
+                    ctrl_inner,
+                    text="+",
+                    command=lambda: self._step_max_h2h(1),
+                    relief="flat",
+                    bd=0,
+                    width=3,
+                    pady=1,
+                    font=self._fonts["body_b"],
+                    cursor="hand2",
+                )
+                set_button_colors(
+                    self._h2h_inc_btn,
+                    bg=COLORS["surface_alt"],
+                    fg=COLORS["text_primary"],
+                    hover_bg="#2B3447",
+                    hover_fg="#FFFFFF",
+                )
+                self._h2h_inc_btn.pack(side="left", padx=(6, 0))
+
+                h_val_wrap = tk.Frame(h2h_row, bg=h2h_bg, width=175, height=34)
+                h_val_wrap.grid(row=0, column=2, sticky="e")
+                h_val_wrap.pack_propagate(False)
+
+                self._h2h_val_lbl = tk.Label(
+                    h_val_wrap,
+                    text="",
+                    anchor="e",
+                    bg=h2h_bg,
+                    fg="#4AAC4D",
+                    font=self._fonts["small_b"],
+                )
+                self._h2h_val_lbl.pack(fill="x")
+                self._h2h_sub_lbl = tk.Label(
+                    h_val_wrap,
+                    text="Default: 1 per player",
+                    anchor="e",
+                    bg=h2h_bg,
+                    fg=COLORS["text_tertiary"],
+                    font=self._fonts["tiny"],
+                )
+                self._h2h_sub_lbl.pack(fill="x")
+
+                # Teammate Hover Handling (Pick/Ban Phase) right below Max H2H Per Player
+                hover_row = tk.Frame(
+                    strat_card,
+                    bg=h2h_bg,
+                    highlightthickness=1,
+                    highlightbackground="#222A3C",
+                    padx=8,
+                    pady=6,
+                )
+                hover_row.pack(fill="x", pady=(2, 4))
+                hover_row.columnconfigure(0, weight=1, minsize=220)
+                hover_row.columnconfigure(1, weight=0, minsize=250)
+                hover_row.columnconfigure(2, weight=0, minsize=165)
+
+                hv_info = tk.Frame(hover_row, bg=h2h_bg)
+                hv_info.grid(row=0, column=0, sticky="ew")
+
+                tk.Label(
+                    hv_info,
+                    text="↳ Teammate Hovers (Pick/Ban Phase)",
+                    bg=h2h_bg,
+                    fg="#FBBF24",
+                    font=self._fonts["small_b"],
+                ).pack(anchor="w")
+
+                tk.Label(
+                    hv_info,
+                    text="How recommended bans handle heroes your teammates hover during Pick/Ban",
+                    bg=h2h_bg,
+                    fg=COLORS["text_tertiary"],
+                    font=self._fonts["tiny"],
+                ).pack(anchor="w", padx=(12, 0))
+
+                hv_btns_wrap = tk.Frame(hover_row, bg=h2h_bg)
+                hv_btns_wrap.grid(row=0, column=1, sticky="ew")
+
+                hv_btns_inner = tk.Frame(hv_btns_wrap, bg=h2h_bg)
+                hv_btns_inner.pack(anchor="center", pady=2)
+
+                self._hover_mode_btns: Dict[str, tk.Button] = {}
+                for mode_key, mode_lbl in (
+                    ("avoid", "Don't Ban"),
+                    ("warn", "Warn Icon"),
+                    ("ignore", "Ignore"),
+                ):
+                    mbtn = tk.Button(
+                        hv_btns_inner,
+                        text=mode_lbl,
+                        command=lambda mk=mode_key: self._set_teammate_hover_mode(mk),
+                        relief="flat",
+                        bd=0,
+                        padx=8,
+                        pady=3,
+                        font=self._fonts["small_b"],
+                        cursor="hand2",
+                    )
+                    mbtn.pack(side="left", padx=(0, 5))
+                    self._hover_mode_btns[mode_key] = mbtn
+
+                hv_val_wrap = tk.Frame(hover_row, bg=h2h_bg, width=165, height=34)
+                hv_val_wrap.grid(row=0, column=2, sticky="e")
+                hv_val_wrap.pack_propagate(False)
+
+                self._hover_mode_val_lbl = tk.Label(
+                    hv_val_wrap,
+                    text="",
+                    anchor="e",
+                    bg=h2h_bg,
+                    fg=COLORS["amber_fg"],
+                    font=self._fonts["small_b"],
+                )
+                self._hover_mode_val_lbl.pack(fill="x")
+                self._hover_mode_sub_lbl = tk.Label(
+                    hv_val_wrap,
+                    text="",
+                    anchor="e",
+                    bg=h2h_bg,
+                    fg=COLORS["text_tertiary"],
+                    font=self._fonts["tiny"],
+                )
+                self._hover_mode_sub_lbl.pack(fill="x")
+
         self._bind_mousewheel_recursive(self._w_inner, self._on_weights_mousewheel)
         self._refresh_weight_readouts()
 
@@ -1096,13 +1386,80 @@ class SettingsView(tk.Frame):
         self._refresh_weight_readouts()
         self._schedule_live_preview()
 
-    def _apply_weight_preset(self, preset: BanWeights) -> None:
+    @staticmethod
+    def _validate_h2h_digits(proposed: str) -> bool:
+        return proposed == "" or (proposed.isdigit() and len(proposed) <= 2)
+
+    def _on_max_h2h_text_changed(self, *_args: object) -> None:
+        if getattr(self, "_h2h_syncing", False):
+            return
+        raw = self._h2h_var.get().strip()
+        if not raw or not raw.isdigit():
+            return
+        clamped = max(MAX_H2H_PER_PLAYER_MIN, min(MAX_H2H_PER_PLAYER_MAX, int(raw)))
+        if clamped != self._draft.ban_weights.max_h2h_per_player:
+            self._draft.ban_weights.max_h2h_per_player = clamped
+            self._refresh_weight_readouts()
+            self._schedule_live_preview()
+
+    def _commit_max_h2h_entry(self) -> None:
+        raw = self._h2h_var.get().strip()
+        if raw and raw.isdigit():
+            val = max(MAX_H2H_PER_PLAYER_MIN, min(MAX_H2H_PER_PLAYER_MAX, int(raw)))
+        else:
+            val = self._draft.ban_weights.max_h2h_per_player
+        self._set_max_h2h(val)
+
+    def _step_max_h2h(self, delta: int) -> None:
+        cur = self._draft.ban_weights.max_h2h_per_player
+        nxt = max(MAX_H2H_PER_PLAYER_MIN, min(MAX_H2H_PER_PLAYER_MAX, cur + delta))
+        self._set_max_h2h(nxt)
+
+    def _set_max_h2h(self, value: int) -> None:
+        clamped = max(MAX_H2H_PER_PLAYER_MIN, min(MAX_H2H_PER_PLAYER_MAX, int(value)))
+        changed = clamped != self._draft.ban_weights.max_h2h_per_player
+        self._draft.ban_weights.max_h2h_per_player = clamped
+        self._h2h_syncing = True
+        try:
+            self._h2h_var.set(str(clamped))
+        finally:
+            self._h2h_syncing = False
+        self._refresh_weight_readouts()
+        if changed:
+            self._schedule_live_preview()
+
+    def _set_teammate_hover_mode(self, mode: str) -> None:
+        cleaned = mode if mode in ("avoid", "warn", "ignore") else DEFAULT_TEAMMATE_HOVER_MODE
+        changed = cleaned != self._draft.ban_weights.teammate_hover_mode
+        self._draft.ban_weights.teammate_hover_mode = cleaned
+        self._refresh_weight_readouts()
+        if changed:
+            self._schedule_live_preview()
+
+    def _apply_weight_preset(self, preset: BanWeights, reset_h2h: bool = False) -> None:
+        preserved_h2h = (
+            DEFAULT_MAX_H2H_PER_PLAYER
+            if reset_h2h
+            else self._draft.ban_weights.max_h2h_per_player
+        )
+        preserved_hover = (
+            DEFAULT_TEAMMATE_HOVER_MODE
+            if reset_h2h
+            else self._draft.ban_weights.teammate_hover_mode
+        )
         self._draft.ban_weights = BanWeights(**preset.to_dict())
+        self._draft.ban_weights.max_h2h_per_player = preserved_h2h
+        self._draft.ban_weights.teammate_hover_mode = preserved_hover
         for fn, slider in self._core_sliders.items():
             slider.set(float(getattr(self._draft.ban_weights, fn)), notify=False)
         self._recent_blend_slider.set(float(self._draft.ban_weights.recent_games_share) * 100.0, notify=False)
         for fn, slider in self._equity_sliders.items():
             slider.set(float(getattr(self._draft.ban_weights, fn)), notify=False)
+        self._h2h_syncing = True
+        try:
+            self._h2h_var.set(str(self._draft.ban_weights.max_h2h_per_player))
+        finally:
+            self._h2h_syncing = False
         self._refresh_weight_readouts()
         self._schedule_live_preview()
 
@@ -1152,6 +1509,44 @@ class SettingsView(tk.Frame):
             self._equity_val_labels[fn].configure(text=f"{raw_txt}  ({round(share)}%)")
             self._equity_impact_labels[fn].configure(text=eq_impacts[fn])
 
+        if hasattr(self, "_h2h_val_lbl"):
+            h2h_cap = w.max_h2h_per_player
+            if h2h_cap <= 0:
+                self._h2h_val_lbl.configure(text="0 / player (H2H off)", fg=COLORS["text_tertiary"])
+            elif h2h_cap == 1:
+                self._h2h_val_lbl.configure(text="1 / player (largest gap)", fg="#4AAC4D")
+            else:
+                self._h2h_val_lbl.configure(text=f"{h2h_cap} / player (top {h2h_cap} gaps)", fg="#4AAC4D")
+
+        if hasattr(self, "_hover_mode_btns"):
+            cur_hm = w.teammate_hover_mode
+            mode_styles = {
+                "avoid": ("#173320", COLORS["green"], "#214A2E", "#6EE771"),
+                "warn": (COLORS["amber_bg"], COLORS["amber_fg"], "#4D3719", "#FDE68A"),
+                "ignore": ("#273042", COLORS["text_primary"], "#334057", "#FFFFFF"),
+            }
+            for mk, mbtn in self._hover_mode_btns.items():
+                if mk == cur_hm:
+                    bg_c, fg_c, hbg_c, hfg_c = mode_styles[mk]
+                    set_button_colors(mbtn, bg=bg_c, fg=fg_c, hover_bg=hbg_c, hover_fg=hfg_c)
+                else:
+                    set_button_colors(
+                        mbtn,
+                        bg=COLORS["surface_alt"],
+                        fg=COLORS["text_secondary"],
+                        hover_bg="#2B3447",
+                        hover_fg=COLORS["text_primary"],
+                    )
+            if cur_hm == "avoid":
+                self._hover_mode_val_lbl.configure(text="Don't ban hovers", fg=COLORS["green"])
+                self._hover_mode_sub_lbl.configure(text="Skips & promotes next ban")
+            elif cur_hm == "warn":
+                self._hover_mode_val_lbl.configure(text="Show warning icon", fg=COLORS["amber_fg"])
+                self._hover_mode_sub_lbl.configure(text="Flags hovered bans with ⚠")
+            else:
+                self._hover_mode_val_lbl.configure(text="Ignore hovers", fg=COLORS["text_tertiary"])
+                self._hover_mode_sub_lbl.configure(text="No hover adjustment")
+
         tu_pts_txt = f"{tu_max:.1f}".rstrip("0").rstrip(".")
         self._formula_summary_lbl.configure(
             text=(
@@ -1162,10 +1557,12 @@ class SettingsView(tk.Frame):
             )
         )
 
-        # Highlight matching preset button if any
-        cur_dict = w.to_dict()
+        # Highlight matching preset button (ignoring per-player H2H cap & hover mode so presets stay highlighted)
+        ignored_preset_keys = ("max_h2h_per_player", "teammate_hover_mode")
+        cur_dict = {k: v for k, v in w.to_dict().items() if k not in ignored_preset_keys}
         for pbtn, pweights in self._weight_preset_btns:
-            if pweights.to_dict() == cur_dict:
+            p_dict = {k: v for k, v in pweights.to_dict().items() if k not in ignored_preset_keys}
+            if p_dict == cur_dict:
                 set_button_colors(
                     pbtn,
                     bg="#332B14",
@@ -2059,10 +2456,12 @@ class SettingsView(tk.Frame):
 
     def _reset_all_defaults(self) -> None:
         self._draft.text_scale = DEFAULT_TEXT_SCALE
+        self._draft.auto_scan_scoreboard = True
         self._text_slider.set(int(round(DEFAULT_TEXT_SCALE * 100)), notify=False)
         self._refresh_text_controls()
+        self._refresh_scan_toggle_btn()
 
-        self._apply_weight_preset(BanWeights())
+        self._apply_weight_preset(BanWeights(), reset_h2h=True)
 
         self._counters = default_counter_matchups()
         self._draft.counter_matchups = None
