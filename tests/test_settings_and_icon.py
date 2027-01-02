@@ -167,8 +167,10 @@ class TestSettingsAndIcon(unittest.TestCase):
             mgr = ConfigManager(path=cfg_path)
             loaded_legacy = mgr.load()
             self.assertEqual(loaded_legacy.text_scale, 1.0)
+            self.assertTrue(loaded_legacy.show_ban_recommendations)
             self.assertEqual(loaded_legacy.ban_weights, BanWeights())
             self.assertEqual(loaded_legacy.ban_weights.max_h2h_per_player, 1)
+            self.assertTrue(loaded_legacy.ban_weights.only_ban_displayed_top_heroes)
             self.assertIsNone(loaded_legacy.counter_matchups)
             self.assertTrue(loaded_legacy.always_on_top)
 
@@ -181,6 +183,7 @@ class TestSettingsAndIcon(unittest.TestCase):
                 always_on_top=False,
                 manual_uid="123456",
                 auto_detect=False,
+                show_ban_recommendations=False,
                 text_scale=1.30,
                 ban_weights=BanWeights(
                     peak_rank=10.0,
@@ -195,6 +198,7 @@ class TestSettingsAndIcon(unittest.TestCase):
                     enhanced_teamup=20.0,
                     ally_protection=15.0,
                     max_h2h_per_player=3,
+                    only_ban_displayed_top_heroes=False,
                 ),
                 counter_matchups=custom_counters,
             )
@@ -202,6 +206,7 @@ class TestSettingsAndIcon(unittest.TestCase):
 
             reloaded = mgr.load()
             self.assertAlmostEqual(reloaded.text_scale, 1.30)
+            self.assertFalse(reloaded.show_ban_recommendations)
             self.assertEqual(reloaded.ban_weights.hero_winrate, 45.0)
             self.assertEqual(reloaded.ban_weights.recent_games_share, 0.75)
             self.assertEqual(reloaded.ban_weights.hero_rating_weight, 35.0)
@@ -209,6 +214,7 @@ class TestSettingsAndIcon(unittest.TestCase):
             self.assertEqual(reloaded.ban_weights.enhanced_teamup, 20.0)
             self.assertEqual(reloaded.ban_weights.ally_protection, 15.0)
             self.assertEqual(reloaded.ban_weights.max_h2h_per_player, 3)
+            self.assertFalse(reloaded.ban_weights.only_ban_displayed_top_heroes)
             self.assertEqual(reloaded.counter_matchups, custom_counters)
 
             # Explicitly empty counter map {} must persist as empty, not revert to defaults
@@ -271,11 +277,11 @@ class TestSettingsAndIcon(unittest.TestCase):
             "10": _recent("10", 15, [(1048, 10, 2)]),
         }
 
-        season_only = BanWeights(recent_games_share=0.0)
+        season_only = BanWeights(recent_games_share=0.0, only_ban_displayed_top_heroes=False)
         res_season = analyze_bans(_live_game(allies, enemies), recent_by_uid=recent_map, ban_weights=season_only)
         self.assertEqual(res_season.primary_bans[0].hero_id, 1024)
 
-        recent_only = BanWeights(recent_games_share=1.0)
+        recent_only = BanWeights(recent_games_share=1.0, only_ban_displayed_top_heroes=False)
         res_recent = analyze_bans(_live_game(allies, enemies), recent_by_uid=recent_map, ban_weights=recent_only)
         self.assertEqual(res_recent.primary_bans[0].hero_id, 1048)
 
@@ -652,15 +658,28 @@ class TestSettingsAndIcon(unittest.TestCase):
             self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "avoid")
             view._set_teammate_hover_mode("ignore")
             self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "ignore")
-            # Reset restores default "warn"
+            # Top Heroes Only toggle defaults to True, toggles cleanly, and resets on Reset Weights
+            self.assertTrue(view._draft.ban_weights.only_ban_displayed_top_heroes)
+            view._toggle_only_displayed_top_heroes()
+            self.assertFalse(view._draft.ban_weights.only_ban_displayed_top_heroes)
+            # General tab exists with label "General" and Ban Recommendations toggle defaults to True
+            self.assertEqual(view._tab_buttons["general"].cget("text"), "General")
+            self.assertTrue(view._draft.show_ban_recommendations)
+            view._toggle_ban_recommendations()
+            self.assertFalse(view._draft.show_ban_recommendations)
+            # Reset restores defaults
             view._apply_weight_preset(BanWeights(), reset_h2h=True)
             self.assertEqual(view._draft.ban_weights.teammate_hover_mode, "warn")
+            self.assertTrue(view._draft.ban_weights.only_ban_displayed_top_heroes)
             view._h2h_var.set("4")
             view._set_teammate_hover_mode("avoid")
+            view._toggle_only_displayed_top_heroes()
             view._handle_save()
             self.assertEqual(len(saved), 1)
             self.assertEqual(saved[0].ban_weights.max_h2h_per_player, 4)
             self.assertEqual(saved[0].ban_weights.teammate_hover_mode, "avoid")
+            self.assertFalse(saved[0].ban_weights.only_ban_displayed_top_heroes)
+            self.assertFalse(saved[0].show_ban_recommendations)
         finally:
             if view is not None:
                 try:
@@ -675,6 +694,105 @@ class TestSettingsAndIcon(unittest.TestCase):
             except tk.TclError:
                 pass
             gc.collect()
+
+    def test_ui_settings_button_height_ban_toggle_and_scroll_preservation(self) -> None:
+        import gc
+        from dataclasses import replace
+        from unittest import mock
+
+        from app.sample_data import build_sample_state
+        from app.ui import RivalsLiveApp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = ConfigManager(path=Path(tmp) / "config.json")
+            mgr.save(AppConfig(geometry="920x620", text_scale=1.0, show_ban_recommendations=True))
+            with mock.patch("app.ui.LivePollerWorker.start"), mock.patch(
+                "app.ui.ScoreboardScannerWorker.start"
+            ), mock.patch("app.ui.check_for_update_async"):
+                app = RivalsLiveApp(config_manager=mgr)
+                try:
+                    # 1. Settings button matches height of adjacent buttons across text scales
+                    for scale in (0.80, 1.00, 1.50):
+                        app.config.text_scale = scale
+                        app._apply_text_scale()
+                        app.root.update()
+                        heights = {
+                            app.auto_btn.winfo_height(),
+                            app.sample_btn.winfo_height(),
+                            app.pin_btn.winfo_height(),
+                            app.settings_btn.winfo_height(),
+                        }
+                        self.assertEqual(len(heights), 1, f"Button heights differed at scale {scale}: {heights}")
+                        self.assertGreaterEqual(app.settings_btn.winfo_width(), 24)
+
+                    # Restore 1.0 scale and load a live match so canvas is scrollable
+                    app.config.text_scale = 1.0
+                    app._apply_text_scale()
+                    state1 = build_sample_state(now=1798180000.0)
+                    app._apply_state(state1)
+                    app.root.update()
+                    self.assertTrue(app.canvas.find_withtag("jump_details"))
+                    self.assertGreater(app._max_scroll_y(), 200)
+
+                    # 2. Scroll down and verify scroll height is preserved when a NEW game starts
+                    target_scroll = min(220, app._max_scroll_y())
+                    app._scroll_to_y(target_scroll)
+                    app.root.update()
+                    self.assertAlmostEqual(app._current_scroll_y(), target_scroll, delta=3)
+
+                    assert state1.live_game is not None
+                    new_game = replace(
+                        state1.live_game,
+                        start_time_seconds=(state1.live_game.start_time_seconds or 0) + 600,
+                        fetched_at=state1.live_game.fetched_at + 600.0,
+                    )
+                    state2 = replace(state1, live_game=new_game, last_updated=(state1.last_updated or 0.0) + 600.0)
+                    app._apply_state(state2)
+                    app.root.update()
+                    self.assertAlmostEqual(app._current_scroll_y(), target_scroll, delta=3)
+
+                    # 3. Simulate Cloudflare verification overlay hide/restore + refresh -> scroll preserved!
+                    class _FakeVerificationView:
+                        def __init__(self) -> None:
+                            self.is_showing = True
+
+                        def winfo_manager(self) -> str:
+                            return ""
+
+                        def hide_panel(self) -> None:
+                            self.is_showing = False
+
+                        def schedule_park_on_bridge(self, _origin: str) -> None:
+                            pass
+
+                        def cleanup(self) -> None:
+                            pass
+
+                    app._capture_scroll_position()
+                    app.body_outer.pack_forget()
+                    app._verification_view = _FakeVerificationView()  # type: ignore[assignment]
+                    app.root.update()
+                    with mock.patch.object(app.worker, "resume_after_verification"):
+                        app._on_verification_complete("https://api.rivalsdata.com")
+                    app.root.update()
+                    state3 = replace(state2, last_updated=(state2.last_updated or 0.0) + 5.0)
+                    app._apply_state(state3)
+                    app.root.update()
+                    self.assertAlmostEqual(app._current_scroll_y(), target_scroll, delta=3)
+
+                    # 4. Toggling show_ban_recommendations OFF hides Top 4 Bans & Ban Decision Details
+                    off_cfg = AppConfig(
+                        text_scale=1.0,
+                        show_ban_recommendations=False,
+                        ban_weights=app.config.ban_weights,
+                    )
+                    app._apply_runtime_settings(off_cfg, redraw_lobby=True)
+                    app.root.update()
+                    self.assertFalse(app.canvas.find_withtag("jump_details"))
+                    self.assertFalse(app.canvas.find_withtag("ban_tile_0"))
+                finally:
+                    app._on_close()
+                    gc.collect()
 
     def test_deadpool_role_icons_are_distinct_across_vanguard_duelist_strategist(self) -> None:
         # Both normal and lord icon sets must have distinct role-badged portraits for 10571/10572/10573

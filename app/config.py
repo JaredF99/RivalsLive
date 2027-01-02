@@ -67,6 +67,7 @@ class BanWeights:
     ally_protection: float = 20.0     # 20% default -> 1.00x Ally Cost
     max_h2h_per_player: int = DEFAULT_MAX_H2H_PER_PLAYER
     teammate_hover_mode: str = DEFAULT_TEAMMATE_HOVER_MODE
+    only_ban_displayed_top_heroes: bool = True
 
     def clamped(self) -> "BanWeights":
         return BanWeights(
@@ -85,6 +86,7 @@ class BanWeights:
                 _clamp(round(_safe_float(self.max_h2h_per_player, DEFAULT_MAX_H2H_PER_PLAYER)), MAX_H2H_PER_PLAYER_MIN, MAX_H2H_PER_PLAYER_MAX)
             ),
             teammate_hover_mode=_normalize_hover_mode(self.teammate_hover_mode),
+            only_ban_displayed_top_heroes=bool(self.only_ban_displayed_top_heroes),
         )
 
     def normalized_core(self) -> Tuple[float, float, float, float, float, float]:
@@ -147,6 +149,7 @@ class BanWeights:
             "ally_protection": c.ally_protection,
             "max_h2h_per_player": c.max_h2h_per_player,
             "teammate_hover_mode": c.teammate_hover_mode,
+            "only_ban_displayed_top_heroes": c.only_ban_displayed_top_heroes,
         }
 
     @classmethod
@@ -187,6 +190,9 @@ class BanWeights:
                 round(_safe_float(raw.get("max_h2h_per_player"), defaults.max_h2h_per_player))
             ),
             teammate_hover_mode=_normalize_hover_mode(raw.get("teammate_hover_mode")),
+            only_ban_displayed_top_heroes=bool(
+                raw.get("only_ban_displayed_top_heroes", defaults.only_ban_displayed_top_heroes)
+            ),
         ).clamped()
 
 
@@ -264,6 +270,7 @@ class AppConfig:
     manual_uid: Optional[str] = None
     auto_detect: bool = True
     auto_scan_scoreboard: bool = True
+    show_ban_recommendations: bool = True
     text_scale: float = DEFAULT_TEXT_SCALE
     ban_weights: BanWeights = field(default_factory=BanWeights)
     counter_matchups: Optional[CounterMatchupMap] = None
@@ -287,7 +294,7 @@ class AppConfig:
                 (cid, tuple((tid, lbl, wt) for tid, (lbl, wt) in sorted(targets.items())))
                 for cid, targets in sorted(self.counter_matchups.items())
             )
-        return (round(self.text_scale, 3), weights_sig, counters_sig)
+        return (round(self.text_scale, 3), bool(self.show_ban_recommendations), weights_sig, counters_sig)
 
 
 class ConfigManager:
@@ -313,6 +320,7 @@ class ConfigManager:
                 manual_uid=(str(raw["manual_uid"]).strip() if raw.get("manual_uid") else None),
                 auto_detect=bool(raw.get("auto_detect", True)),
                 auto_scan_scoreboard=bool(raw.get("auto_scan_scoreboard", True)),
+                show_ban_recommendations=bool(raw.get("show_ban_recommendations", True)),
                 text_scale=text_scale,
                 ban_weights=BanWeights.from_dict(raw.get("ban_weights")),
                 counter_matchups=deserialize_counter_matchups(raw.get("counter_matchups")),
@@ -334,6 +342,7 @@ class ConfigManager:
                 "manual_uid": config.manual_uid,
                 "auto_detect": bool(config.auto_detect),
                 "auto_scan_scoreboard": bool(config.auto_scan_scoreboard),
+                "show_ban_recommendations": bool(config.show_ban_recommendations),
                 "text_scale": round(_clamp(config.text_scale, TEXT_SCALE_MIN, TEXT_SCALE_MAX), 2),
                 "ban_weights": config.ban_weights.to_dict(),
                 "counter_matchups": serialized_counters,

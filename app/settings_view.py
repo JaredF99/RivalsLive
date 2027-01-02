@@ -125,6 +125,7 @@ def _clone_config(cfg: AppConfig) -> AppConfig:
         manual_uid=cfg.manual_uid,
         auto_detect=cfg.auto_detect,
         auto_scan_scoreboard=cfg.auto_scan_scoreboard,
+        show_ban_recommendations=cfg.show_ban_recommendations,
         text_scale=cfg.text_scale,
         ban_weights=BanWeights(**cfg.ban_weights.to_dict()),
         counter_matchups=(
@@ -144,7 +145,7 @@ class SettingsView(tk.Frame):
         on_live_preview: Callable[[AppConfig], None],
         on_save: Callable[[AppConfig], None],
         on_cancel: Callable[[AppConfig], None],
-        initial_tab: str = "text",
+        initial_tab: str = "general",
     ) -> None:
         super().__init__(parent, bg=COLORS["bg"])
         self._icon_cache = icon_cache
@@ -189,13 +190,14 @@ class SettingsView(tk.Frame):
 
         self._tab_buttons: Dict[str, tk.Button] = {}
         self._tab_frames: Dict[str, tk.Frame] = {}
-        self._active_tab: str = initial_tab
+        normalized_tab = "general" if initial_tab == "text" else initial_tab
+        self._active_tab: str = normalized_tab
 
         self._build_shell()
-        self._build_text_tab()
+        self._build_general_tab()
         self._build_weights_tab()
         self._build_counters_tab()
-        self._select_tab(initial_tab)
+        self._select_tab(normalized_tab)
 
     @property
     def active_tab(self) -> str:
@@ -240,7 +242,7 @@ class SettingsView(tk.Frame):
 
         tk.Label(
             left_titles,
-            text=f"  ·  v{APP_VERSION}  ·  Text size, ban decision weights, and counter-pick matchups",
+            text=f"  ·  v{APP_VERSION}  ·  General display, ban decision weights, and counter-pick matchups",
             bg=COLORS["surface"],
             fg=COLORS["text_secondary"],
             font=self._fonts["small"],
@@ -271,7 +273,7 @@ class SettingsView(tk.Frame):
         tab_bar.pack(fill="x", side="top")
 
         for key, label in (
-            ("text", "Text Size"),
+            ("general", "General"),
             ("weights", "Ban Weights"),
             ("counters", "Counter Picks"),
         ):
@@ -362,6 +364,10 @@ class SettingsView(tk.Frame):
         self._body_host.pack(fill="both", expand=True)
 
     def _select_tab(self, key: str) -> None:
+        if key == "text":
+            key = "general"
+        if key not in self._tab_frames:
+            key = "general"
         self._active_tab = key
         for k, btn in self._tab_buttons.items():
             if k == key:
@@ -390,17 +396,124 @@ class SettingsView(tk.Frame):
             self.after_idle(self._redraw_counter_panes)
         elif key == "weights":
             self.after_idle(self._sync_weights_scroll)
-        elif key == "text":
+        elif key == "general":
+            self.after_idle(self._sync_general_scroll)
             self.after_idle(self._redraw_text_preview)
 
     # ------------------------------------------------------------------
-    # Tab 1: Text Size
+    # Tab 1: General
     # ------------------------------------------------------------------
 
-    def _build_text_tab(self) -> None:
-        frame = tk.Frame(self._body_host, bg=COLORS["bg"], padx=16, pady=14)
-        self._tab_frames["text"] = frame
+    def _build_general_tab(self) -> None:
+        outer = tk.Frame(self._body_host, bg=COLORS["bg"])
+        self._tab_frames["general"] = outer
 
+        self._g_canvas = tk.Canvas(outer, bg=COLORS["bg"], highlightthickness=0, bd=0)
+        self._g_scroll = CustomScrollbar(outer, command=self._g_canvas.yview, width=12, bg=COLORS["bg"])
+        self._g_canvas.configure(yscrollcommand=self._g_scroll.set)
+        self._g_scroll.pack(side="right", fill="y")
+        self._g_canvas.pack(side="left", fill="both", expand=True)
+
+        frame = tk.Frame(self._g_canvas, bg=COLORS["bg"], padx=16, pady=12)
+        self._g_inner = frame
+        self._g_win_id = self._g_canvas.create_window((0, 0), window=frame, anchor="nw")
+        self._g_inner.bind("<Configure>", lambda _e: self._sync_general_scroll())
+        self._g_canvas.bind("<Configure>", self._on_general_canvas_configure)
+        self._g_canvas.bind("<MouseWheel>", self._on_general_mousewheel)
+
+        # Tab Scoreboard Auto-Scan Card
+        scan_card = tk.Frame(
+            frame,
+            bg=COLORS["surface"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=18,
+            pady=10,
+        )
+        scan_card.pack(fill="x")
+
+        scan_left = tk.Frame(scan_card, bg=COLORS["surface"])
+        scan_left.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            scan_left,
+            text="In-Match Hero Detection (Tab Scoreboard)",
+            bg=COLORS["surface"],
+            fg=COLORS["text_primary"],
+            font=self._fonts["body_b"],
+        ).pack(anchor="w")
+
+        tk.Label(
+            scan_left,
+            text="Passively captures your game monitor when you press Tab in a match to show every player's current hero (100% external, anti-cheat safe).",
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            font=self._fonts["small"],
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        self._scan_toggle_btn = tk.Button(
+            scan_card,
+            text="",
+            command=self._toggle_auto_scan,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            font=self._fonts["small_b"],
+            cursor="hand2",
+        )
+        self._scan_toggle_btn.pack(side="right", padx=(12, 0))
+        self._refresh_scan_toggle_btn()
+
+        # Ban Recommendations Visibility Card
+        ban_card = tk.Frame(
+            frame,
+            bg=COLORS["surface"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=18,
+            pady=10,
+        )
+        ban_card.pack(fill="x", pady=(10, 0))
+
+        ban_left = tk.Frame(ban_card, bg=COLORS["surface"])
+        ban_left.pack(side="left", fill="x", expand=True)
+
+        tk.Label(
+            ban_left,
+            text="Ban Recommendations",
+            bg=COLORS["surface"],
+            fg=COLORS["text_primary"],
+            font=self._fonts["body_b"],
+        ).pack(anchor="w")
+
+        tk.Label(
+            ban_left,
+            text="Show Top 4 Bans, Counter Picks, and Ban Decision Details (including Head-to-Head conflicts) in the live lobby view.",
+            bg=COLORS["surface"],
+            fg=COLORS["text_secondary"],
+            font=self._fonts["small"],
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 0))
+
+        self._ban_recs_toggle_btn = tk.Button(
+            ban_card,
+            text="",
+            command=self._toggle_ban_recommendations,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            font=self._fonts["small_b"],
+            cursor="hand2",
+        )
+        self._ban_recs_toggle_btn.pack(side="right", padx=(12, 0))
+        self._refresh_ban_recs_toggle_btn()
+
+        # Interface Text Size Card
         card = tk.Frame(
             frame,
             bg=COLORS["surface"],
@@ -409,7 +522,7 @@ class SettingsView(tk.Frame):
             padx=18,
             pady=14,
         )
-        card.pack(fill="x")
+        card.pack(fill="x", pady=(10, 0))
 
         top_row = tk.Frame(card, bg=COLORS["surface"])
         top_row.pack(fill="x")
@@ -511,52 +624,6 @@ class SettingsView(tk.Frame):
             btn.pack(side="left", padx=(0, 6))
             self._text_preset_btns[pct] = btn
 
-        # Tab Scoreboard Auto-Scan Card
-        scan_card = tk.Frame(
-            frame,
-            bg=COLORS["surface"],
-            highlightthickness=1,
-            highlightbackground=COLORS["border"],
-            padx=18,
-            pady=12,
-        )
-        scan_card.pack(fill="x", pady=(12, 0))
-
-        scan_left = tk.Frame(scan_card, bg=COLORS["surface"])
-        scan_left.pack(side="left", fill="x", expand=True)
-
-        tk.Label(
-            scan_left,
-            text="In-Match Hero Detection (Tab Scoreboard)",
-            bg=COLORS["surface"],
-            fg=COLORS["text_primary"],
-            font=self._fonts["body_b"],
-        ).pack(anchor="w")
-
-        tk.Label(
-            scan_left,
-            text="Passively captures your game monitor when you press Tab in a match to show every player's current hero (100% external, anti-cheat safe).",
-            bg=COLORS["surface"],
-            fg=COLORS["text_secondary"],
-            font=self._fonts["small"],
-            wraplength=520,
-            justify="left",
-        ).pack(anchor="w", pady=(2, 0))
-
-        self._scan_toggle_btn = tk.Button(
-            scan_card,
-            text="",
-            command=self._toggle_auto_scan,
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=5,
-            font=self._fonts["small_b"],
-            cursor="hand2",
-        )
-        self._scan_toggle_btn.pack(side="right", padx=(12, 0))
-        self._refresh_scan_toggle_btn()
-
         # Live Preview Card
         preview_card = tk.Frame(
             frame,
@@ -564,9 +631,9 @@ class SettingsView(tk.Frame):
             highlightthickness=1,
             highlightbackground=COLORS["border"],
             padx=18,
-            pady=14,
+            pady=12,
         )
-        preview_card.pack(fill="both", expand=True, pady=(12, 0))
+        preview_card.pack(fill="both", expand=True, pady=(10, 0))
 
         tk.Label(
             preview_card,
@@ -579,6 +646,7 @@ class SettingsView(tk.Frame):
         self._preview_canvas = tk.Canvas(
             preview_card,
             bg=COLORS["bg"],
+            height=190,
             highlightthickness=1,
             highlightbackground=COLORS["border"],
             bd=0,
@@ -586,7 +654,30 @@ class SettingsView(tk.Frame):
         self._preview_canvas.pack(fill="both", expand=True)
         self._preview_canvas.bind("<Configure>", lambda _e: self._redraw_text_preview())
 
+        self._bind_mousewheel_recursive(self._g_inner, self._on_general_mousewheel)
         self._refresh_text_controls()
+
+    def _on_general_canvas_configure(self, event: tk.Event) -> None:  # type: ignore[type-arg]
+        w = max(400, event.width)
+        self._g_canvas.itemconfigure(self._g_win_id, width=w)
+        self._sync_general_scroll()
+
+    def _sync_general_scroll(self) -> None:
+        try:
+            self._g_canvas.configure(scrollregion=self._g_canvas.bbox("all"))
+            lo, hi = self._g_canvas.yview()
+            self._g_scroll.set(lo, hi)
+        except tk.TclError:
+            pass
+
+    def _on_general_mousewheel(self, event: tk.Event) -> None:  # type: ignore[type-arg]
+        if self._active_tab != "general":
+            return
+        if not self._g_scroll.scrollable:
+            return
+        units = -int(round(event.delta / 40.0))
+        self._g_canvas.yview_scroll(units, "units")
+        self._sync_general_scroll()
 
     def _on_text_slider_changed(self, val: float) -> None:
         self._draft.text_scale = round(max(TEXT_SCALE_MIN, min(TEXT_SCALE_MAX, val / 100.0)), 2)
@@ -603,6 +694,33 @@ class SettingsView(tk.Frame):
         self._draft.auto_scan_scoreboard = not self._draft.auto_scan_scoreboard
         self._refresh_scan_toggle_btn()
         self._schedule_live_preview()
+
+    def _toggle_ban_recommendations(self) -> None:
+        self._draft.show_ban_recommendations = not self._draft.show_ban_recommendations
+        self._refresh_ban_recs_toggle_btn()
+        self._schedule_live_preview()
+
+    def _refresh_ban_recs_toggle_btn(self) -> None:
+        if not hasattr(self, "_ban_recs_toggle_btn"):
+            return
+        if self._draft.show_ban_recommendations:
+            self._ban_recs_toggle_btn.configure(text="Ban Recommendations: ON")
+            set_button_colors(
+                self._ban_recs_toggle_btn,
+                bg="#1D3624",
+                fg=COLORS["green"],
+                hover_bg="#274A31",
+                hover_fg="#6EE771",
+            )
+        else:
+            self._ban_recs_toggle_btn.configure(text="Ban Recommendations: OFF")
+            set_button_colors(
+                self._ban_recs_toggle_btn,
+                bg=COLORS["surface_alt"],
+                fg=COLORS["text_secondary"],
+                hover_bg="#2B3447",
+                hover_fg=COLORS["text_primary"],
+            )
 
     def _refresh_scan_toggle_btn(self) -> None:
         if not hasattr(self, "_scan_toggle_btn"):
@@ -1130,6 +1248,81 @@ class SettingsView(tk.Frame):
             imp_lbl.pack(fill="x")
             self._equity_impact_labels[field_name] = imp_lbl
 
+            # Place Enemy Displayed Top Heroes Only toggle directly below Step 2 Hero Rating
+            if field_name == "hero_rating_weight":
+                top_bg = "#131823"
+                top_row = tk.Frame(
+                    strat_card,
+                    bg=top_bg,
+                    highlightthickness=1,
+                    highlightbackground="#222A3C",
+                    padx=8,
+                    pady=6,
+                )
+                top_row.pack(fill="x", pady=(2, 6))
+                top_row.columnconfigure(0, weight=1, minsize=231)
+                top_row.columnconfigure(1, weight=0, minsize=230)
+                top_row.columnconfigure(2, weight=0, minsize=175)
+
+                t_info = tk.Frame(top_row, bg=top_bg)
+                t_info.grid(row=0, column=0, sticky="ew")
+
+                tk.Label(
+                    t_info,
+                    text="↳ Enemy Displayed Top Heroes Only",
+                    bg=top_bg,
+                    fg="#93C5FD",
+                    font=self._fonts["small_b"],
+                ).pack(anchor="w")
+
+                tk.Label(
+                    t_info,
+                    text="Only recommend bans for heroes shown in the enemies' Top Heroes column",
+                    bg=top_bg,
+                    fg=COLORS["text_tertiary"],
+                    font=self._fonts["tiny"],
+                ).pack(anchor="w", padx=(12, 0))
+
+                t_ctrl_wrap = tk.Frame(top_row, bg=top_bg, width=230, height=30)
+                t_ctrl_wrap.grid(row=0, column=1, sticky="ew")
+                t_ctrl_wrap.pack_propagate(False)
+
+                self._top_heroes_only_btn = tk.Button(
+                    t_ctrl_wrap,
+                    text="",
+                    command=self._toggle_only_displayed_top_heroes,
+                    relief="flat",
+                    bd=0,
+                    padx=12,
+                    pady=3,
+                    font=self._fonts["small_b"],
+                    cursor="hand2",
+                )
+                self._top_heroes_only_btn.pack(anchor="center", pady=2)
+
+                t_val_wrap = tk.Frame(top_row, bg=top_bg, width=175, height=34)
+                t_val_wrap.grid(row=0, column=2, sticky="e")
+                t_val_wrap.pack_propagate(False)
+
+                self._top_heroes_only_val_lbl = tk.Label(
+                    t_val_wrap,
+                    text="",
+                    anchor="e",
+                    bg=top_bg,
+                    fg="#60A5FA",
+                    font=self._fonts["small_b"],
+                )
+                self._top_heroes_only_val_lbl.pack(fill="x")
+                self._top_heroes_only_sub_lbl = tk.Label(
+                    t_val_wrap,
+                    text="",
+                    anchor="e",
+                    bg=top_bg,
+                    fg=COLORS["text_tertiary"],
+                    font=self._fonts["tiny"],
+                )
+                self._top_heroes_only_sub_lbl.pack(fill="x")
+
             # Place Max Head-to-Heads Per Player input directly beneath Ally Cost (Teammate Protection)
             if field_name == "ally_protection":
                 h2h_bg = "#131823"
@@ -1436,6 +1629,13 @@ class SettingsView(tk.Frame):
         if changed:
             self._schedule_live_preview()
 
+    def _toggle_only_displayed_top_heroes(self) -> None:
+        self._draft.ban_weights.only_ban_displayed_top_heroes = (
+            not self._draft.ban_weights.only_ban_displayed_top_heroes
+        )
+        self._refresh_weight_readouts()
+        self._schedule_live_preview()
+
     def _apply_weight_preset(self, preset: BanWeights, reset_h2h: bool = False) -> None:
         preserved_h2h = (
             DEFAULT_MAX_H2H_PER_PLAYER
@@ -1447,9 +1647,15 @@ class SettingsView(tk.Frame):
             if reset_h2h
             else self._draft.ban_weights.teammate_hover_mode
         )
+        preserved_top_only = (
+            True
+            if reset_h2h
+            else self._draft.ban_weights.only_ban_displayed_top_heroes
+        )
         self._draft.ban_weights = BanWeights(**preset.to_dict())
         self._draft.ban_weights.max_h2h_per_player = preserved_h2h
         self._draft.ban_weights.teammate_hover_mode = preserved_hover
+        self._draft.ban_weights.only_ban_displayed_top_heroes = preserved_top_only
         for fn, slider in self._core_sliders.items():
             slider.set(float(getattr(self._draft.ban_weights, fn)), notify=False)
         self._recent_blend_slider.set(float(self._draft.ban_weights.recent_games_share) * 100.0, notify=False)
@@ -1509,6 +1715,30 @@ class SettingsView(tk.Frame):
             self._equity_val_labels[fn].configure(text=f"{raw_txt}  ({round(share)}%)")
             self._equity_impact_labels[fn].configure(text=eq_impacts[fn])
 
+        if hasattr(self, "_top_heroes_only_btn"):
+            if w.only_ban_displayed_top_heroes:
+                self._top_heroes_only_btn.configure(text="Top Heroes Only: ON")
+                set_button_colors(
+                    self._top_heroes_only_btn,
+                    bg="#173320",
+                    fg=COLORS["green"],
+                    hover_bg="#214A2E",
+                    hover_fg="#6EE771",
+                )
+                self._top_heroes_only_val_lbl.configure(text="Displayed top heroes", fg="#60A5FA")
+                self._top_heroes_only_sub_lbl.configure(text="Default: ON")
+            else:
+                self._top_heroes_only_btn.configure(text="Top Heroes Only: OFF")
+                set_button_colors(
+                    self._top_heroes_only_btn,
+                    bg=COLORS["surface_alt"],
+                    fg=COLORS["text_secondary"],
+                    hover_bg="#2B3447",
+                    hover_fg=COLORS["text_primary"],
+                )
+                self._top_heroes_only_val_lbl.configure(text="All enemy heroes", fg=COLORS["text_tertiary"])
+                self._top_heroes_only_sub_lbl.configure(text="Includes recent & prof")
+
         if hasattr(self, "_h2h_val_lbl"):
             h2h_cap = w.max_h2h_per_player
             if h2h_cap <= 0:
@@ -1557,8 +1787,8 @@ class SettingsView(tk.Frame):
             )
         )
 
-        # Highlight matching preset button (ignoring per-player H2H cap & hover mode so presets stay highlighted)
-        ignored_preset_keys = ("max_h2h_per_player", "teammate_hover_mode")
+        # Highlight matching preset button (ignoring per-player H2H cap, hover mode, & top-hero filter so presets stay highlighted)
+        ignored_preset_keys = ("max_h2h_per_player", "teammate_hover_mode", "only_ban_displayed_top_heroes")
         cur_dict = {k: v for k, v in w.to_dict().items() if k not in ignored_preset_keys}
         for pbtn, pweights in self._weight_preset_btns:
             p_dict = {k: v for k, v in pweights.to_dict().items() if k not in ignored_preset_keys}
@@ -2457,9 +2687,11 @@ class SettingsView(tk.Frame):
     def _reset_all_defaults(self) -> None:
         self._draft.text_scale = DEFAULT_TEXT_SCALE
         self._draft.auto_scan_scoreboard = True
+        self._draft.show_ban_recommendations = True
         self._text_slider.set(int(round(DEFAULT_TEXT_SCALE * 100)), notify=False)
         self._refresh_text_controls()
         self._refresh_scan_toggle_btn()
+        self._refresh_ban_recs_toggle_btn()
 
         self._apply_weight_preset(BanWeights(), reset_h2h=True)
 

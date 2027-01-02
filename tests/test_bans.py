@@ -229,11 +229,86 @@ class TestBans(unittest.TestCase):
         without_recent = analyze_bans(_live_game(allies, enemies))
         self.assertEqual(without_recent.primary_bans[0].hero_id, 1024)
 
-        with_recent = analyze_bans(_live_game(allies, enemies), recent_by_uid=recent_map)
-        self.assertEqual(with_recent.primary_bans[0].hero_id, 1048)
-        self.assertTrue(with_recent.has_recent_data)
-        self.assertEqual(with_recent.primary_bans[0].primary_enemy.recent_games, 10)
-        self.assertEqual(with_recent.primary_bans[0].primary_enemy.recent_winrate, 80)
+        # Default (only_ban_displayed_top_heroes=True) keeps displayed top hero 1024 when 1048 isn't in top_heroes
+        with_recent_default = analyze_bans(_live_game(allies, enemies), recent_by_uid=recent_map)
+        self.assertEqual(with_recent_default.primary_bans[0].hero_id, 1024)
+
+        # With only_ban_displayed_top_heroes=False, off-list hot recent pick 1048 takes Ban #1
+        with_recent_all = analyze_bans(
+            _live_game(allies, enemies),
+            recent_by_uid=recent_map,
+            ban_weights=BanWeights(only_ban_displayed_top_heroes=False),
+        )
+        self.assertEqual(with_recent_all.primary_bans[0].hero_id, 1048)
+        self.assertTrue(with_recent_all.has_recent_data)
+        self.assertEqual(with_recent_all.primary_bans[0].primary_enemy.recent_games, 10)
+        self.assertEqual(with_recent_all.primary_bans[0].primary_enemy.recent_winrate, 80)
+
+        # When Psylocke (1048) IS in displayed top_heroes, recent games boost it over stale Hela even with default ON
+        enemies_displayed = [
+            _member(
+                "10",
+                "EnemyShift",
+                1,
+                30,
+                16,
+                14,
+                (_season_hero(1024, 10, 8, 30), _season_hero(1048, 3, 2, 30)),
+            ),
+        ]
+        with_recent_displayed = analyze_bans(_live_game(allies, enemies_displayed), recent_by_uid=recent_map)
+        self.assertEqual(with_recent_displayed.primary_bans[0].hero_id, 1048)
+
+    def test_only_ban_displayed_top_heroes_filters_bans_and_counters_and_handles_deadpool(self) -> None:
+        allies = [
+            _member("1", "AllyDiver", 0, 40, 26, 14, (_season_hero(1036, 22, 8, 40),), rank_level=19, rank_score=4860.0),
+        ]
+        # Enemy 10 displays ONLY top 4 season heroes: Hela (1024), Magneto (1037), Luna (1031), Tankpool (10571 -> Deadpool 1057).
+        # 5th season hero Storm (1015) is NOT in displayed top_heroes[:4].
+        # Recent matches add hot Psylocke (1048) and anti-dive Namor (1045) which are NOT in displayed top_heroes.
+        enemies = [
+            _member(
+                "10",
+                "EnemyFlex",
+                1,
+                50,
+                32,
+                18,
+                (
+                    _season_hero(1024, 12, 8, 50),
+                    _season_hero(1037, 8, 7, 50),
+                    _season_hero(1031, 6, 5, 50),
+                    _season_hero(10571, 4, 2, 50),  # Tankpool -> canonical Deadpool (1057)
+                    _season_hero(1015, 10, 0, 50),  # 5th hero: not displayed in top_heroes[:4]
+                ),
+                rank_level=19,
+                rank_score=4880.0,
+            ),
+        ]
+        recent_map = {
+            "10": _recent("10", 15, [(1048, 9, 1), (1045, 5, 0)]),
+        }
+
+        # Default ON: only heroes from enemy displayed top_heroes[:4] (canonicalized) can be banned or counter-banned
+        res_on = analyze_bans(_live_game(allies, enemies), recent_by_uid=recent_map, max_counter_bans=4)
+        all_ban_ids_on = {r.hero_id for r in list(res_on.primary_bans) + list(res_on.backup_bans)}
+        displayed_canon = {1024, 1037, 1031, 1057}
+        self.assertTrue(all_ban_ids_on.issubset(displayed_canon), f"Unexpected non-displayed ban: {all_ban_ids_on}")
+        self.assertNotIn(1048, all_ban_ids_on)
+        self.assertNotIn(1015, all_ban_ids_on)
+        self.assertIn(1057, all_ban_ids_on)  # Canonical Deadpool from Tankpool in top_heroes IS allowed
+        self.assertNotIn(1045, {c.hero_id for c in res_on.counter_bans})
+
+        # Toggle OFF: recent/5th heroes Psylocke (1048), Storm (1015), and counter Namor (1045) become eligible
+        res_off = analyze_bans(
+            _live_game(allies, enemies),
+            recent_by_uid=recent_map,
+            max_counter_bans=4,
+            ban_weights=BanWeights(only_ban_displayed_top_heroes=False),
+        )
+        all_ban_ids_off = {r.hero_id for r in list(res_off.primary_bans) + list(res_off.backup_bans)}
+        self.assertIn(1048, all_ban_ids_off)
+        self.assertIn(1045, {c.hero_id for c in res_off.counter_bans})
 
     def test_recent_games_flip_head_to_head_differential(self) -> None:
         # Season stats look even on Hawkeye (1021), but recent games show Ally crushing it & Enemy cold

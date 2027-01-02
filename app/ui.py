@@ -182,7 +182,7 @@ class RivalsLiveApp:
             self.root, APP_ICON_ICO, APP_ICON_PNG, is_root=True
         )
         self._settings_view: Optional[SettingsView] = None
-        self._last_settings_tab: str = "text"
+        self._last_settings_tab: str = "general"
         self._verification_view: Optional[VerificationView] = None
         self._wv_transport = WebView2Transport()
         self._wv_drain_after_id: Optional[str] = None
@@ -233,6 +233,7 @@ class RivalsLiveApp:
 
         # Smooth coalesced scrolling state
         self._scroll_total_h: int = 0
+        self._saved_scroll_y: int = 0
         self._scroll_pending_px: float = 0.0
         self._scroll_after_id: Optional[str] = None
         self._details_y: int = 0
@@ -283,8 +284,8 @@ class RivalsLiveApp:
 
         self.worker.start()
         self._scanner.start()
-        self.root.after(40, self._drain_queues)
-        self.root.after(1500, self._start_update_check)
+        self._drain_after_id: Optional[str] = self.root.after(40, self._drain_queues)
+        self._update_after_id: Optional[str] = self.root.after(1500, self._start_update_check)
 
     def _refresh_win32_icon(self) -> None:
         destroy_win32_icons(self._win32_icons)
@@ -300,6 +301,12 @@ class RivalsLiveApp:
         for name, (_family, base_sz) in _BASE_FONT_SPECS.items():
             self._fonts[name].configure(size=max(6, int(round(base_sz * s))))
         self.header_frame.configure(height=max(56, int(round(58 * max(0.95, s)))))
+        self._sync_settings_btn_width()
+
+    def _sync_settings_btn_width(self) -> None:
+        if hasattr(self, "settings_btn") and hasattr(self, "pin_btn"):
+            btn_h = self.pin_btn.winfo_reqheight()
+            self.settings_btn.configure(width=max(26, btn_h))
 
     def run(self) -> None:
         self.root.mainloop()
@@ -393,7 +400,7 @@ class RivalsLiveApp:
             font=self._fonts["small_b"],
             cursor="hand2",
         )
-        self.auto_btn.pack(side="left", padx=(0, 6))
+        self.auto_btn.pack(side="left", fill="y", padx=(0, 6))
 
         self.uid_entry_var = tk.StringVar(value=self.config.manual_uid or "")
         self.uid_entry = tk.Entry(
@@ -411,7 +418,7 @@ class RivalsLiveApp:
         )
         self.uid_entry.bind("<Return>", lambda _e: self._apply_manual_uid())
         if not self.config.auto_detect:
-            self.uid_entry.pack(side="left", padx=(0, 6), ipady=2)
+            self.uid_entry.pack(side="left", fill="y", padx=(0, 6), ipady=2)
 
         self.sample_btn = tk.Button(
             controls,
@@ -424,7 +431,7 @@ class RivalsLiveApp:
             font=self._fonts["small_b"],
             cursor="hand2",
         )
-        self.sample_btn.pack(side="left", padx=(0, 6))
+        self.sample_btn.pack(side="left", fill="y", padx=(0, 6))
 
         self.pin_var = tk.BooleanVar(value=self.config.always_on_top)
         self.pin_btn = tk.Button(
@@ -438,7 +445,7 @@ class RivalsLiveApp:
             font=self._fonts["small_b"],
             cursor="hand2",
         )
-        self.pin_btn.pack(side="left", padx=(0, 6))
+        self.pin_btn.pack(side="left", fill="y", padx=(0, 6))
 
         self.settings_btn = tk.Button(
             controls,
@@ -446,11 +453,12 @@ class RivalsLiveApp:
             command=self._toggle_settings,
             relief="flat",
             bd=0,
-            padx=6,
-            pady=4,
+            padx=0,
+            pady=0,
             cursor="hand2",
         )
-        self.settings_btn.pack(side="left")
+        self.settings_btn.pack(side="left", fill="y")
+        self._sync_settings_btn_width()
         self.settings_btn.bind("<Enter>", self._on_settings_btn_enter)
         self.settings_btn.bind("<Leave>", self._on_settings_btn_leave)
 
@@ -686,6 +694,7 @@ class RivalsLiveApp:
                 self._settings_view._select_tab(tab)
             return
         self._clear_tooltip()
+        self._capture_scroll_position()
         if self._verification_view is not None and self._verification_view.is_showing:
             self._verification_view.hide_panel()
             self._verification_view.pack_forget()
@@ -785,6 +794,7 @@ class RivalsLiveApp:
 
     def _reveal_verification_view(self) -> None:
         self._clear_tooltip()
+        self._capture_scroll_position()
         if self.banner_frame.winfo_manager():
             self.banner_frame.pack_forget()
         view = self._ensure_verification_view()
@@ -805,6 +815,7 @@ class RivalsLiveApp:
         reset_cookies: bool = False,
     ) -> None:
         self._clear_tooltip()
+        self._capture_scroll_position()
         if self.banner_frame.winfo_manager():
             self.banner_frame.pack_forget()
         view = self._ensure_verification_view()
@@ -900,6 +911,7 @@ class RivalsLiveApp:
     def _apply_runtime_settings(self, updated: AppConfig, redraw_lobby: bool = True) -> None:
         self.config.text_scale = updated.text_scale
         self.config.auto_scan_scoreboard = updated.auto_scan_scoreboard
+        self.config.show_ban_recommendations = updated.show_ban_recommendations
         self.config.ban_weights = updated.ban_weights
         self.config.counter_matchups = updated.counter_matchups
         self._scanner.set_enabled(self.config.auto_scan_scoreboard)
@@ -928,7 +940,7 @@ class RivalsLiveApp:
             self.uid_entry.pack_forget()
             self.worker.set_mode(True, self.config.manual_uid)
         else:
-            self.uid_entry.pack(side="left", padx=(0, 6), ipady=2, before=self.sample_btn)
+            self.uid_entry.pack(side="left", fill="y", padx=(0, 6), ipady=2, before=self.sample_btn)
             self.uid_entry.focus_set()
             uid_txt = self.uid_entry_var.get().strip()
             self.config.manual_uid = uid_txt or None
@@ -1041,7 +1053,7 @@ class RivalsLiveApp:
                 except tk.TclError:
                     pass
 
-        self.root.after(40, self._drain_queues)
+        self._drain_after_id = self.root.after(40, self._drain_queues)
 
     def _apply_state(self, state: AppState, reset_scroll: bool = False) -> None:
         prev_live_key = (
@@ -1131,8 +1143,7 @@ class RivalsLiveApp:
                 self._rendered_sig = None
             else:
                 self._rendered_sig = sig
-                match_changed = reset_scroll or (new_live_key != prev_live_key)
-                self._redraw_canvas(preserve_scroll=not match_changed)
+                self._redraw_canvas(preserve_scroll=not reset_scroll)
 
     def _start_update_check(self) -> None:
         check_for_update_async(
@@ -1244,7 +1255,12 @@ class RivalsLiveApp:
         if state is None:
             return
 
-        prev_top_y = self._current_scroll_y() if preserve_scroll else 0
+        if preserve_scroll:
+            self._capture_scroll_position()
+            prev_top_y = self._saved_scroll_y
+        else:
+            prev_top_y = 0
+            self._saved_scroll_y = 0
         self._clear_tooltip()
         self._pending_canvas_icons.clear()
         self.canvas.delete("all")
@@ -1269,7 +1285,7 @@ class RivalsLiveApp:
         self.canvas.configure(scrollregion=(0, 0, cw, total_h))
 
         if preserve_scroll and prev_top_y > 0:
-            self._scroll_to_y(prev_top_y)
+            self._scroll_to_y(prev_top_y, update_saved=False)
         else:
             self.canvas.yview_moveto(0.0)
         self._sync_scrollbar()
@@ -1331,16 +1347,21 @@ class RivalsLiveApp:
     def _draw_live_game(self, state: AppState, x0: int, y: int, w: int) -> int:
         assert state.live_game is not None
         live = state.live_game
-        analysis: BanAnalysis = analyze_bans(
-            live,
-            state.recent_by_uid,
-            state.profiles_by_uid,
-            max_primary_bans=2,
-            max_backup_bans=2,
-            max_counter_bans=4,
-            ban_weights=self.config.ban_weights,
-            counter_matchups=self.config.effective_counter_matchups(),
-            teammate_hovers=self._teammate_hovers_by_hero(state),
+        show_bans = bool(self.config.show_ban_recommendations)
+        analysis: Optional[BanAnalysis] = (
+            analyze_bans(
+                live,
+                state.recent_by_uid,
+                state.profiles_by_uid,
+                max_primary_bans=2,
+                max_backup_bans=2,
+                max_counter_bans=4,
+                ban_weights=self.config.ban_weights,
+                counter_matchups=self.config.effective_counter_matchups(),
+                teammate_hovers=self._teammate_hovers_by_hero(state),
+            )
+            if show_bans
+            else None
         )
 
         # Optional stale/previous match pill
@@ -1364,8 +1385,9 @@ class RivalsLiveApp:
         # ------------------------------------------------------------------
         # DEFAULT VIEW TOP: 1) Compact Top 4 Bans + Counter Picks (Icon + Score)
         # ------------------------------------------------------------------
-        y = self._draw_compact_top_bans(state, analysis, x0, y, w)
-        y += 8
+        if show_bans and analysis is not None:
+            y = self._draw_compact_top_bans(state, analysis, x0, y, w)
+            y += 8
 
         # ------------------------------------------------------------------
         # DEFAULT VIEW MAIN: 2) Live Current Picks Bar + Team Roster Tables
@@ -1388,10 +1410,14 @@ class RivalsLiveApp:
         # ------------------------------------------------------------------
         # SCROLL DOWN: 3) Detailed Ban Decisions, Counter Picks & Head-to-Head
         # ------------------------------------------------------------------
-        y += 6
-        self._details_y = max(0, y - 6)
-        self._counters_y = self._details_y
-        y = self._draw_ban_details_section(state, analysis, x0, y, w)
+        if show_bans and analysis is not None:
+            y += 6
+            self._details_y = max(0, y - 6)
+            self._counters_y = self._details_y
+            y = self._draw_ban_details_section(state, analysis, x0, y, w)
+        else:
+            self._details_y = 0
+            self._counters_y = 0
         return y
 
     def _draw_compact_top_bans(
@@ -3198,9 +3224,17 @@ class RivalsLiveApp:
     def _max_scroll_y(self) -> int:
         return max(0, self._scroll_total_h - self.canvas.winfo_height())
 
-    def _scroll_to_y(self, target_y: int) -> None:
+    def _capture_scroll_position(self) -> None:
+        if self.body_outer.winfo_manager() and self._max_scroll_y() > 0:
+            cur_y = self._current_scroll_y()
+            if cur_y > 0:
+                self._saved_scroll_y = cur_y
+
+    def _scroll_to_y(self, target_y: int, update_saved: bool = True) -> None:
         max_y = self._max_scroll_y()
         clamped = max(0, min(max_y, target_y))
+        if update_saved:
+            self._saved_scroll_y = clamped
         if self._scroll_total_h > 0:
             self.canvas.yview_moveto(clamped / self._scroll_total_h)
         self._sync_scrollbar()
@@ -3208,6 +3242,8 @@ class RivalsLiveApp:
     def _scrollbar_command(self, *args: object) -> None:
         self._scroll_pending_px = 0.0
         self.canvas.yview(*args)
+        if self._max_scroll_y() > 0:
+            self._saved_scroll_y = self._current_scroll_y()
         self._sync_scrollbar()
 
     def _sync_scrollbar(self) -> None:
@@ -3272,7 +3308,10 @@ class RivalsLiveApp:
                 self.root.after_cancel(self._resize_after_id)
             self._resize_after_id = self.root.after(30, self._handle_debounced_resize)
         else:
-            self._sync_scrollbar()
+            if self._saved_scroll_y > 0 and self._scroll_total_h > event.height:
+                self._scroll_to_y(self._saved_scroll_y, update_saved=False)
+            else:
+                self._sync_scrollbar()
 
     def _handle_debounced_resize(self) -> None:
         self._resize_after_id = None
@@ -3290,12 +3329,14 @@ class RivalsLiveApp:
             self.config_manager.save(self.config)
 
     def _on_close(self) -> None:
-        if self._wv_drain_after_id is not None:
-            try:
-                self.root.after_cancel(self._wv_drain_after_id)
-            except tk.TclError:
-                pass
-            self._wv_drain_after_id = None
+        for attr in ("_wv_drain_after_id", "_drain_after_id", "_update_after_id", "_scroll_after_id", "_resize_after_id"):
+            aid = getattr(self, attr, None)
+            if aid is not None:
+                try:
+                    self.root.after_cancel(aid)
+                except tk.TclError:
+                    pass
+                setattr(self, attr, None)
         self._wv_transport.close()
         if self._settings_view is not None:
             self._settings_view.cleanup()

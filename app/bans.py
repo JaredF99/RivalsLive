@@ -65,6 +65,7 @@ class _ResolvedWeights:
     enhanced_teamup_max: float
     max_h2h_per_player: int
     teammate_hover_mode: str
+    only_ban_displayed_top_heroes: bool
 
     @classmethod
     def from_ban_weights(cls, weights: Optional[BanWeights]) -> "_ResolvedWeights":
@@ -98,6 +99,7 @@ class _ResolvedWeights:
             enhanced_teamup_max=teamup_max,
             max_h2h_per_player=w.max_h2h_per_player,
             teammate_hover_mode=w.teammate_hover_mode,
+            only_ban_displayed_top_heroes=w.only_ban_displayed_top_heroes,
         )
 
 
@@ -970,6 +972,7 @@ def _compute_counter_bans(
     max_counter_bans: int,
     counter_matchups: Mapping[int, Mapping[int, Tuple[str, float]]],
     weights: _ResolvedWeights,
+    allowed_enemy_hero_ids: Optional[Set[int]] = None,
 ) -> Tuple[CounterPickBan, ...]:
     # Collect active/strong ally hero picks (either optimally assigned or within 12 pts of their best)
     strong_ally_picks: List[Tuple[PlayerHeroProfile, bool]] = []
@@ -996,6 +999,8 @@ def _compute_counter_bans(
 
     for ek in enemy_keys:
         for cid, e_prof in enemy_pools.get(ek, {}).items():
+            if allowed_enemy_hero_ids is not None and cid not in allowed_enemy_hero_ids:
+                continue
             if e_prof.impact_score < COUNTER_ENEMY_MIN_RATING:
                 continue
             targets = counter_matchups.get(cid)
@@ -1333,9 +1338,20 @@ def analyze_bans(
 
     base_enemy_best = _best_unbanned_enemy_ratings(set())
 
+    enemy_displayed_top_hero_ids: Set[int] = {
+        canonical_ban_hero_id(h.hero_id)
+        for m in enemy_members
+        for h in m.top_heroes[:4]
+    }
+    allowed_enemy_ban_ids: Optional[Set[int]] = (
+        enemy_displayed_top_hero_ids if weights.only_ban_displayed_top_heroes else None
+    )
+
     # Evaluate raw unadjusted enemy threat for every candidate hero
     raw_candidates: List[Tuple[int, float, float, Optional[str], List[PlayerHeroProfile]]] = []
     for hid, e_players in enemy_by_hero.items():
+        if allowed_enemy_ban_ids is not None and hid not in allowed_enemy_ban_ids:
+            continue
         e_score = _team_hero_score(e_players)
         if e_score < MIN_CANDIDATE_SCORE:
             continue
@@ -1751,6 +1767,7 @@ def analyze_bans(
         max_counter_bans=max_counter_bans + (len(normalized_hovers) if hover_mode == "avoid" else 0),
         counter_matchups=active_counters,
         weights=weights,
+        allowed_enemy_hero_ids=allowed_enemy_ban_ids,
     )
     filtered_counters: List[CounterPickBan] = []
     for cban in raw_counter_bans:
