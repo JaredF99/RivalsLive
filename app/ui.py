@@ -255,8 +255,10 @@ class RivalsLiveApp:
         enable_dark_titlebar(self.root, force_repaint=False)
         self.root.deiconify()
         enable_dark_titlebar(self.root, force_repaint=True)
-        self.root.after(20, lambda: enable_dark_titlebar(self.root, force_repaint=True))
-        self.root.after(25, self._refresh_win32_icon)
+        self._titlebar_after_id: Optional[str] = self.root.after(
+            20, lambda: enable_dark_titlebar(self.root, force_repaint=True)
+        )
+        self._icon_after_id: Optional[str] = self.root.after(25, self._refresh_win32_icon)
 
         detector = LocalGameDetector()
         self._api = RivalsDataClient(
@@ -1159,7 +1161,7 @@ class RivalsLiveApp:
             text=f"Update available: {info.latest_tag}  (installed v{info.current_version})"
         )
         self.update_download_btn.configure(text=f"Download {info.latest_tag}")
-        if not self.update_frame.winfo_ismapped():
+        if not self.update_frame.winfo_manager():
             self.update_frame.pack(fill="x", after=self.header_divider)
 
     def _open_update_release(self) -> None:
@@ -1168,7 +1170,7 @@ class RivalsLiveApp:
 
     def _dismiss_update_banner(self) -> None:
         self._update_dismissed = True
-        if self.update_frame.winfo_ismapped():
+        if self.update_frame.winfo_manager():
             self.update_frame.pack_forget()
 
     def _update_banner(self, state: AppState) -> None:
@@ -3329,7 +3331,15 @@ class RivalsLiveApp:
             self.config_manager.save(self.config)
 
     def _on_close(self) -> None:
-        for attr in ("_wv_drain_after_id", "_drain_after_id", "_update_after_id", "_scroll_after_id", "_resize_after_id"):
+        for attr in (
+            "_wv_drain_after_id",
+            "_drain_after_id",
+            "_update_after_id",
+            "_scroll_after_id",
+            "_resize_after_id",
+            "_titlebar_after_id",
+            "_icon_after_id",
+        ):
             aid = getattr(self, attr, None)
             if aid is not None:
                 try:
@@ -3355,6 +3365,9 @@ class RivalsLiveApp:
         self.icon_cache.close()
         self._api_cache.flush()
         self._icon_executor.shutdown(wait=False, cancel_futures=True)
+        self._photo_cache.clear()
+        self._pending_label_icons.clear()
+        self._pending_canvas_icons.clear()
         self.root.destroy()
 
 

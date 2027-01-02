@@ -1,13 +1,16 @@
-"""Bundle Rivals Live into `dist/` with an embedded app icon and Windows metadata.
+"""Bundle Rivals Live into `dist/` with an embedded app icon, Windows metadata, and installer.
 
 Defaults to PyInstaller `--onedir` (`dist/Rivals Live/Rivals Live.exe`), which launches
 significantly faster than `--onefile` by avoiding temp-folder extraction and antivirus
 re-scanning on every startup, while preserving user `config.json` and `cache/` across rebuilds.
 
 Usage:
-    python scripts/build_exe.py             # Build fast --onedir bundle in dist/Rivals Live/
-    python scripts/build_exe.py --zip       # Also package dist/Rivals Live-win64.zip
-    python scripts/build_exe.py --onefile   # Build a single-file dist/Rivals Live.exe
+    python scripts/build_exe.py                  # Build fast --onedir bundle in dist/Rivals Live/
+    python scripts/build_exe.py --zip            # Also package dist/Rivals Live-win64.zip
+    python scripts/build_exe.py --installer      # Also compile dist/Rivals Live-Setup-win64.exe (Inno Setup 6)
+    python scripts/build_exe.py --installer-only # Compile installer from existing dist/Rivals Live/
+    python scripts/build_exe.py --onefile        # Build a single-file dist/Rivals Live.exe
+    python scripts/build_exe.py --all            # Build --onedir, --zip, --installer, and --onefile
 """
 
 from __future__ import annotations
@@ -31,8 +34,10 @@ from app.constants import APP_VERSION  # noqa: E402
 ENTRY_SCRIPT = ROOT_DIR / "Rivals Live.pyw"
 ASSETS_DIR = ROOT_DIR / "assets"
 ICON_FILE = ASSETS_DIR / "app_icon.ico"
+INSTALLER_SCRIPT = ROOT_DIR / "scripts" / "installer.iss"
 DIST_DIR = ROOT_DIR / "dist"
 APP_NAME = "Rivals Live"
+INSTALLER_BASENAME = f"{APP_NAME}-Setup-win64"
 
 
 def _version_quad(version_str: str) -> tuple[int, int, int, int]:
@@ -170,7 +175,110 @@ def _package_zip(source_dir: Path, zip_path: Path) -> Path:
     return zip_path
 
 
-def build_bundle(onefile: bool = False, make_zip: bool = False) -> Path:
+def find_inno_setup_compiler() -> Path | None:
+    """Locate Inno Setup 6's `ISCC.exe` compiler on Windows."""
+    env_override = os.environ.get("ISCC_PATH", "").strip()
+    if env_override:
+        cand = Path(env_override)
+        if cand.is_file():
+            return cand
+
+    for name in ("ISCC", "ISCC.exe", "iscc"):
+        found = shutil.which(name)
+        if found:
+            return Path(found)
+
+    candidates: list[Path] = []
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+    for base in (
+        os.environ.get("ProgramFiles(x86)"),
+        os.environ.get("ProgramFiles"),
+        r"C:\Program Files (x86)",
+        r"C:\Program Files",
+    ):
+        if base:
+            candidates.append(Path(base) / "Inno Setup 6" / "ISCC.exe")
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _installer_command(
+    iscc_path: Path,
+    source_dir: Path,
+    output_dir: Path = DIST_DIR,
+    version_str: str = APP_VERSION,
+    basename: str = INSTALLER_BASENAME,
+) -> list[str]:
+    quad_str = ".".join(str(x) for x in _version_quad(version_str))
+    clean_ver = version_str.strip().lstrip("vV")
+    return [
+        str(iscc_path),
+        f"/DAppVersion={clean_ver}",
+        f"/DAppVersionQuad={quad_str}",
+        f"/DRepoRoot={ROOT_DIR}",
+        f"/DSourceDir={source_dir}",
+        f"/DOutputDir={output_dir}",
+        f"/DOutputBaseFilename={basename}",
+        str(INSTALLER_SCRIPT),
+    ]
+
+
+def build_installer(
+    source_dir: Path | None = None,
+    output_dir: Path = DIST_DIR,
+    version_str: str = APP_VERSION,
+    basename: str = INSTALLER_BASENAME,
+) -> Path:
+    """Compile the Windows Setup executable from an existing `--onedir` bundle via Inno Setup 6."""
+    if sys.platform != "win32":
+        raise RuntimeError("Windows installer builds require Windows with Inno Setup 6 installed.")
+    if not INSTALLER_SCRIPT.is_file():
+        raise FileNotFoundError(f"Installer script missing: {INSTALLER_SCRIPT}")
+
+    resolved_source = source_dir if source_dir is not None else (DIST_DIR / APP_NAME)
+    if not (resolved_source / f"{APP_NAME}.exe").is_file():
+        raise FileNotFoundError(
+            f"Built bundle not found at {resolved_source / f'{APP_NAME}.exe'}. "
+            "Run `python scripts/build_exe.py` first or pass `--installer` without `--installer-only`."
+        )
+
+    iscc = find_inno_setup_compiler()
+    if iscc is None:
+        raise FileNotFoundError(
+            "Inno Setup 6 compiler (ISCC.exe) not found. Install Inno Setup 6 "
+            "(https://jrsoftware.org/isinfo.php or `winget install JRSoftware.InnoSetup`) "
+            "or set ISCC_PATH to ISCC.exe."
+        )
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cmd = _installer_command(
+        iscc_path=iscc,
+        source_dir=resolved_source,
+        output_dir=output_dir,
+        version_str=version_str,
+        basename=basename,
+    )
+    print(f"Running Inno Setup ({iscc})...")
+    subprocess.run(cmd, cwd=str(ROOT_DIR), check=True)
+
+    installer_exe = output_dir / f"{basename}.exe"
+    if not installer_exe.is_file():
+        raise RuntimeError(f"Expected installer executable not found at {installer_exe}")
+
+    icon_count = _verify_embedded_icon(installer_exe)
+    size_mb = installer_exe.stat().st_size / (1024.0 * 1024.0)
+    print(f"Built {installer_exe} ({size_mb:.2f} MB, embedded icon groups: {icon_count})")
+    if icon_count < 1:
+        raise RuntimeError(f"No embedded icon found in {installer_exe}")
+    return installer_exe
+
+
+def build_bundle(onefile: bool = False, make_zip: bool = False, make_installer: bool = False) -> Path:
     if not ENTRY_SCRIPT.is_file():
         raise FileNotFoundError(f"Entry script missing: {ENTRY_SCRIPT}")
     if not ICON_FILE.is_file():
@@ -258,6 +366,8 @@ def build_bundle(onefile: bool = False, make_zip: bool = False) -> Path:
             zip_out = _package_zip(output_exe.parent, DIST_DIR / f"{APP_NAME}-win64.zip")
             zip_mb = zip_out.stat().st_size / (1024.0 * 1024.0)
             print(f"Packaged {zip_out} ({zip_mb:.2f} MB)")
+        if make_installer:
+            build_installer(source_dir=output_exe.parent, output_dir=DIST_DIR, version_str=APP_VERSION)
 
     if sys.platform == "win32" and icon_count < 1:
         raise RuntimeError(f"No embedded icon found in {output_exe}")
@@ -277,8 +387,33 @@ def main() -> int:
         dest="make_zip",
         help="Also create dist/Rivals Live-win64.zip (only applies to default --onedir mode).",
     )
+    parser.add_argument(
+        "--installer",
+        action="store_true",
+        dest="make_installer",
+        help="Also compile the Windows installer at dist/Rivals Live-Setup-win64.exe via Inno Setup 6.",
+    )
+    parser.add_argument(
+        "--installer-only",
+        action="store_true",
+        dest="installer_only",
+        help="Compile dist/Rivals Live-Setup-win64.exe from an existing dist/Rivals Live/ bundle without running PyInstaller.",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        dest="build_all",
+        help="Build all release artifacts: --onedir bundle, portable --zip, Windows --installer, and standalone --onefile exe.",
+    )
     args = parser.parse_args()
-    build_bundle(onefile=args.onefile, make_zip=args.make_zip)
+    if args.build_all:
+        build_bundle(onefile=False, make_zip=True, make_installer=True)
+        build_bundle(onefile=True, make_zip=False, make_installer=False)
+        return 0
+    if args.installer_only:
+        build_installer(source_dir=DIST_DIR / APP_NAME, output_dir=DIST_DIR, version_str=APP_VERSION)
+        return 0
+    build_bundle(onefile=args.onefile, make_zip=args.make_zip, make_installer=args.make_installer)
     return 0
 
 

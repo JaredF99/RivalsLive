@@ -593,6 +593,11 @@ class TestWebView2HelpersAndTransport(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32" and is_webview2_available(), "Requires Windows Edge WebView2 Runtime")
 class TestLiveWebView2EndToEnd(unittest.TestCase):
+    def tearDown(self) -> None:
+        import gc
+
+        gc.collect()
+
     def test_embedded_verification_view_detects_challenge_clears_and_fetches_while_hidden(self) -> None:
         import tkinter as tk
         import tkinter.font as tkfont

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,9 +15,33 @@ SITE_BASE_URL = "https://rivalsdata.com"
 CDN_BASE_URL = "https://cdn.rivalsdata.com"
 DEFAULT_AVATAR_URL = f"{SITE_BASE_URL}/assets/icons/30000001.webp"
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 GITHUB_REPO = "JaredF99/RivalsLive"
 GITHUB_RELEASES_LATEST_URL = f"https://github.com/{GITHUB_REPO}/releases/latest"
+INSTALLED_MARKER_FILENAME = ".installed"
+
+
+def _is_dir_writable(path: Path) -> bool:
+    """Return True iff the current process can create and remove a file in `path`."""
+    try:
+        if not path.is_dir():
+            return False
+        probe = path / f".rivals_write_probe_{os.getpid()}"
+        probe.write_bytes(b"")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _installed_user_data_dir() -> Path:
+    """Return per-user writable data directory for installed Windows builds."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        return Path(local_app_data) / "Rivals Live"
+    return Path.home() / "AppData" / "Local" / "Rivals Live"
+
+
 def resolve_bundle_dir() -> Path:
     """Return directory containing read-only bundled resources (source or PyInstaller frozen exe)."""
     if getattr(sys, "frozen", False):
@@ -28,9 +53,22 @@ def resolve_bundle_dir() -> Path:
 
 
 def resolve_app_data_dir() -> Path:
-    """Return writable root directory beside the executable (frozen) or project root (source)."""
+    """Return writable root directory for config.json and cache/.
+
+    - Source runs: project root.
+    - Installed Windows builds (installer marker present or read-only install folder such as
+      Program Files): ``%LOCALAPPDATA%\\Rivals Live`` so settings and caches survive upgrades.
+    - Portable frozen builds (zip / single-file exe in a writable folder): beside the executable.
+    """
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe_dir = Path(sys.executable).resolve().parent
+        is_installed = (
+            (exe_dir / INSTALLED_MARKER_FILENAME).is_file()
+            or (exe_dir / "unins000.exe").is_file()
+        )
+        if is_installed or not _is_dir_writable(exe_dir):
+            return _installed_user_data_dir()
+        return exe_dir
     return Path(__file__).resolve().parent.parent
 
 

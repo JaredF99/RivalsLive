@@ -6,10 +6,9 @@ A lightweight, **100% ad-free**, **hands-free** Windows desktop app for your sec
 
 Grab the latest pre-built Windows release from the **[Releases page](https://github.com/JaredF99/RivalsLive/releases/latest)** — no Python installation required:
 
-- **`Rivals Live-win64.zip`** *(Recommended)* — Unzip anywhere and run **`Rivals Live.exe`**. Uses a pre-unpacked folder layout for near-instant startup with zero temp extraction on launch.
-- **`Rivals Live.exe`** — Single-file portable executable if you prefer a standalone binary.
-
-Settings (`config.json`) and cached API responses (`cache/`) are created automatically beside `Rivals Live.exe`.
+- **`Rivals Live-Setup-win64.exe`** *(Recommended — Windows Installer)* — Standard Windows installer with Start Menu & optional Desktop/auto-start shortcuts, clean upgrade-in-place, and Windows Installed Apps uninstaller. Installs per-user by default (no admin prompt required) with an optional all-users install mode, and stores settings (`config.json`) and `cache/` in `%LOCALAPPDATA%\Rivals Live` so they persist across upgrades.
+- **`Rivals Live-win64.zip`** *(Portable folder)* — Unzip anywhere and run **`Rivals Live.exe`**. Uses a pre-unpacked folder layout for near-instant startup with zero temp extraction on launch, storing `config.json` and `cache/` beside `Rivals Live.exe`.
+- **`Rivals Live.exe`** *(Portable single-file)* — Standalone single-file portable executable storing `config.json` and `cache/` beside the `.exe`.
 
 ## Features
 
@@ -64,8 +63,17 @@ Optional build flags:
 # Also create a portable zip archive at dist/Rivals Live-win64.zip
 python scripts/build_exe.py --zip
 
+# Also compile the Windows installer at dist/Rivals Live-Setup-win64.exe (requires Inno Setup 6)
+python scripts/build_exe.py --installer
+
+# Recompile just the Windows installer from an existing dist/Rivals Live/ bundle
+python scripts/build_exe.py --installer-only
+
 # Build a single-file executable at dist/Rivals Live.exe instead
 python scripts/build_exe.py --onefile
+
+# Build all release artifacts (--onedir, --zip, --installer, and --onefile)
+python scripts/build_exe.py --all
 ```
 
 ## Updating Hero & Rank Assets
@@ -97,7 +105,8 @@ app/
   updater.py               # Zero-API GitHub Release update checker (24h disk cache)
 assets/                    # Bundled app icon, hero portraits (normal/Lord), and rank emblems
 scripts/
-  build_exe.py             # PyInstaller bundler outputting to dist/
+  build_exe.py             # PyInstaller bundler & Inno Setup installer builder outputting to dist/
+  installer.iss            # Inno Setup 6 Windows x64 installer definition
   sync_hero_icons.py       # On-demand hero/rank asset sync helper
 tests/                     # Unit test suite
 ```

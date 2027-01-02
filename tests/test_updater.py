@@ -193,12 +193,116 @@ class TestUpdater(unittest.TestCase):
             ):
                 self.assertEqual(default_update_cache_path(), exe_dir.resolve() / "cache" / "update_check.json")
 
+    def test_resolve_app_data_dir_uses_localappdata_for_installed_or_readonly_builds(self) -> None:
+        import os
+
+        from app.constants import INSTALLED_MARKER_FILENAME, resolve_app_data_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_localappdata = tmp_path / "LocalAppData"
+            expected_user_dir = fake_localappdata / "Rivals Live"
+
+            # 1. Installed build with .installed marker
+            installed_dir = tmp_path / "installed_app"
+            installed_dir.mkdir(parents=True)
+            (installed_dir / INSTALLED_MARKER_FILENAME).write_text("installed=1\n", encoding="utf-8")
+            fake_exe = installed_dir / "Rivals Live.exe"
+
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_localappdata)}), mock.patch.object(
+                sys, "frozen", True, create=True
+            ), mock.patch.object(sys, "executable", str(fake_exe)):
+                self.assertEqual(resolve_app_data_dir(), expected_user_dir)
+                self.assertEqual(default_update_cache_path(), expected_user_dir / "cache" / "update_check.json")
+
+            # 2. Installed build with Inno Setup unins000.exe (even without .installed marker)
+            unins_dir = tmp_path / "inno_app"
+            unins_dir.mkdir(parents=True)
+            (unins_dir / "unins000.exe").write_bytes(b"")
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_localappdata)}), mock.patch.object(
+                sys, "frozen", True, create=True
+            ), mock.patch.object(sys, "executable", str(unins_dir / "Rivals Live.exe")):
+                self.assertEqual(resolve_app_data_dir(), expected_user_dir)
+
+            # 3. Read-only directory (e.g. Program Files without elevation)
+            ro_dir = tmp_path / "readonly_app"
+            ro_dir.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_localappdata)}), mock.patch.object(
+                sys, "frozen", True, create=True
+            ), mock.patch.object(sys, "executable", str(ro_dir / "Rivals Live.exe")), mock.patch(
+                "app.constants._is_dir_writable", return_value=False
+            ):
+                self.assertEqual(resolve_app_data_dir(), expected_user_dir)
+
+    def test_ui_update_banner_shows_opens_release_and_dismisses(self) -> None:
+        import gc
+
+        from app.config import ConfigManager
+        from app.ui import RivalsLiveApp
+        from app.updater import UpdateInfo
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = ConfigManager(path=Path(tmp) / "config.json")
+            with mock.patch("app.ui.LivePollerWorker.start"), mock.patch(
+                "app.ui.ScoreboardScannerWorker.start"
+            ), mock.patch("app.ui.check_for_update_async"):
+                app: Optional[RivalsLiveApp] = RivalsLiveApp(config_manager=mgr)
+                app.root.withdraw()
+                try:
+                    info = UpdateInfo(
+                        current_version="1.1.1",
+                        latest_version="1.2.0",
+                        latest_tag="v1.2.0",
+                        release_url="https://github.com/JaredF99/RivalsLive/releases/tag/v1.2.0",
+                        update_available=True,
+                        from_cache=False,
+                    )
+                    self.assertEqual(app.update_frame.winfo_manager(), "")
+                    app._show_update_banner(info)
+                    self.assertEqual(app.update_frame.winfo_manager(), "pack")
+                    self.assertIn("v1.2.0", str(app.update_lbl.cget("text")))
+                    self.assertIn("v1.1.1", str(app.update_lbl.cget("text")))
+
+                    with mock.patch("app.ui.webbrowser.open") as open_mock:
+                        app._open_update_release()
+                        open_mock.assert_called_once_with(info.release_url)
+
+                    app._dismiss_update_banner()
+                    self.assertEqual(app.update_frame.winfo_manager(), "")
+                    # Once dismissed in this session, re-calling _show_update_banner stays dismissed
+                    app._show_update_banner(info)
+                    self.assertEqual(app.update_frame.winfo_manager(), "")
+                finally:
+                    if app is not None:
+                        app._on_close()
+                        app = None
+                    gc.collect()
+
     def test_build_exe_version_matches_app_version(self) -> None:
-        from scripts.build_exe import _render_version_info
+        from scripts.build_exe import INSTALLER_BASENAME, INSTALLER_SCRIPT, _installer_command, _render_version_info
 
         rendered = _render_version_info(APP_VERSION)
         self.assertIn(f"StringStruct('FileVersion', '{APP_VERSION}.0')", rendered)
         self.assertIn(f"StringStruct('ProductVersion', '{APP_VERSION}.0')", rendered)
+
+        self.assertTrue(INSTALLER_SCRIPT.is_file())
+        iss_text = INSTALLER_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("AppId={{7D5B9E41-3C8A-4B26-9E12-6A8F4D2C1B90}", iss_text)
+        self.assertIn("PrivilegesRequired=lowest", iss_text)
+        self.assertIn("PrivilegesRequiredOverridesAllowed=dialog", iss_text)
+        self.assertIn("Excludes: \"cache,cache\\*,config.json,*.new,*.tmp,*.log\"", iss_text)
+
+        cmd = _installer_command(
+            iscc_path=Path(r"C:\Inno\ISCC.exe"),
+            source_dir=Path(r"C:\repo\dist\Rivals Live"),
+            output_dir=Path(r"C:\repo\dist"),
+            version_str=APP_VERSION,
+        )
+        self.assertEqual(cmd[0], r"C:\Inno\ISCC.exe")
+        self.assertIn(f"/DAppVersion={APP_VERSION}", cmd)
+        self.assertIn(f"/DAppVersionQuad={APP_VERSION}.0", cmd)
+        self.assertIn(f"/DOutputBaseFilename={INSTALLER_BASENAME}", cmd)
+        self.assertEqual(cmd[-1], str(INSTALLER_SCRIPT))
 
 
 if __name__ == "__main__":
